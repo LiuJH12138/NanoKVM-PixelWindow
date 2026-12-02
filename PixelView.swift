@@ -11,10 +11,12 @@ final class PixelView: NSView {
     let preview: AVCaptureVideoPreviewLayer
     private var keys: [UInt8] = []
     private var buttons: UInt8 = 0
-    private var lastPoint = CGPoint(x:0.5,y:0.5)
     private var tracking: NSTrackingArea?
     private var modifiers: UInt8 = 0
     private var wheelFraction: CGFloat = 0
+    private var hover = CGPoint(x: 0.5, y: 0.5)
+    private var magnifiedAt: CGPoint?
+    var magnified: Bool { magnifiedAt != nil }
     private var drag: (handle: ResizeHandle, frame: NSRect, start: NSPoint, area: NSRect)?
     var canDropFiles: (() -> Bool)?
     var onDropFiles: (([URL]) -> Bool)?
@@ -22,12 +24,20 @@ final class PixelView: NSView {
     var onRestore: (() -> Void)?
     var aspect: CGFloat = 16.0 / 9.0
     var live = false
+    var inputPaused = false
+    private var heldBeforeFocus: NSEvent.ModifierFlags = []
+    private let routedModifiers: NSEvent.ModifierFlags = [.control, .shift, .option, .command]
+    var routesInput: Bool {
+        live && serial.ready && !inputPaused && window?.isKeyWindow == true &&
+        window?.attachedSheet == nil && window?.firstResponder === self
+    }
     init(session: AVCaptureSession, serial: KVMSerial) {
         self.serial = serial
         preview = AVCaptureVideoPreviewLayer(session:session)
         super.init(frame:.zero)
         registerForDraggedTypes([.fileURL])
         wantsLayer = true
+        layer?.masksToBounds = true
         layer?.backgroundColor = NSColor.black.cgColor
         preview.videoGravity = .resizeAspect
         layer?.addSublayer(preview)
@@ -52,7 +62,7 @@ final class PixelView: NSView {
     override func layout() {
         super.layout()
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        preview.frame = bounds
+        preview.frame = videoViewport(in: bounds, magnifiedAt: magnifiedAt)
         window?.invalidateCursorRects(for: self)
         preview.contentsScale = window?.backingScaleFactor ?? 1
         CATransaction.commit()
@@ -65,7 +75,7 @@ final class PixelView: NSView {
     }
     override func resetCursorRects() {
         super.resetCursorRects()
-        if live && serial.connected {
+        if routesInput {
             addCursorRect(bounds.insetBy(dx: ResizeHandle.inset, dy: ResizeHandle.inset),cursor:NSCursor(image:NSImage(size:NSSize(width:1,height:1)),hotSpot:.zero))
         }
         for (handle, rect) in ResizeHandle.zones(in: bounds) {
@@ -78,22 +88,34 @@ final class PixelView: NSView {
     }
     func releaseInput() {
         drag = nil
-        if !keys.isEmpty || modifiers != 0 { serial.keyboard(0,[]) }
-        if buttons != 0 { serial.mouse(lastPoint,buttons:0) }
         keys.removeAll(); buttons=0; modifiers=0; wheelFraction=0
+        heldBeforeFocus = NSEvent.modifierFlags.intersection(routedModifiers)
+        serial.resetInput()
     }
-    private func update(_ e:NSEvent) {
-        guard live, window?.isKeyWindow == true, bounds.width > 0, bounds.height > 0 else {return}
-        let p = convert(e.locationInWindow,from:nil)
-        lastPoint = CGPoint(x:p.x/bounds.width,y:1-p.y/bounds.height)
-        serial.mouse(lastPoint,buttons:buttons)
+
+    private func update(_ e: NSEvent, motion: Bool = false) {
+        guard routesInput else { return }
+        let point = convert(e.locationInWindow, from: nil)
+        guard let position = videoPosition(point, in: preview.frame, aspect: aspect) else { return }
+        serial.mouse(position, buttons: buttons, motion: motion)
     }
     override func mouseMoved(with e:NSEvent) {
-        if handle(at: e) == nil { update(e) }
+        if bounds.width > 0 && bounds.height > 0 {
+            let point = convert(e.locationInWindow, from: nil)
+            hover = CGPoint(x: min(1, max(0, (point.x - bounds.minX) / bounds.width)),
+                            y: min(1, max(0, (point.y - bounds.minY) / bounds.height)))
+        }
+        if handle(at: e) == nil { update(e, motion: true) }
+    }
+    func toggleMagnification() {
+        releaseInput()
+        magnifiedAt = magnified ? nil : hover
+        needsLayout = true
+        layoutSubtreeIfNeeded()
     }
     override func mouseDragged(with e:NSEvent) {
         guard let drag, let window else {
-            if buttons & 1 != 0 { update(e) }
+            if buttons & 1 != 0 { update(e, motion: true) }
             return
         }
         let p = window.convertPoint(toScreen: e.locationInWindow)
@@ -102,30 +124,36 @@ final class PixelView: NSView {
         window.setFrame(frame, display: true)
         onResize?(window.frame.width)
     }
-    override func rightMouseDragged(with e:NSEvent) { update(e) }
-    override func otherMouseDragged(with e:NSEvent) { update(e) }
+    override func rightMouseDragged(with e:NSEvent) { update(e, motion: true) }
+    override func otherMouseDragged(with e:NSEvent) { update(e, motion: true) }
     override func mouseDown(with e:NSEvent) {
         if e.modifierFlags.contains(.option) {
             releaseInput(); window?.performDrag(with:e); return
         }
         if let handle = handle(at: e), let window, let screen = window.screen {
-            if e.clickCount == 2 { onRestore?(); return }
+            if e.clickCount == 2 {
+                if magnified { toggleMagnification() }
+                onRestore?()
+                return
+            }
             drag = (handle, window.frame, window.convertPoint(toScreen: e.locationInWindow), screen.visibleFrame)
             return
         }
+        guard routesInput else { return }
         buttons |= 1; update(e)
     }
     override func mouseUp(with e:NSEvent) { drag = nil; if buttons & 1 != 0 { buttons &= ~1; update(e) } }
-    override func rightMouseDown(with e:NSEvent) { buttons |= 2; update(e) }
+    override func rightMouseDown(with e:NSEvent) { guard routesInput else { return }; buttons |= 2; update(e) }
     override func rightMouseUp(with e:NSEvent) { buttons &= ~2; update(e) }
-    override func otherMouseDown(with e:NSEvent) { if e.buttonNumber == 2 {buttons |= 4;update(e)} }
+    override func otherMouseDown(with e:NSEvent) { if e.buttonNumber == 2 && routesInput {buttons |= 4;update(e)} }
     override func otherMouseUp(with e:NSEvent) { if e.buttonNumber == 2 {buttons &= ~4;update(e)} }
     override func scrollWheel(with e:NSEvent) {
-        guard live else {return}
+        guard routesInput, let point = videoPosition(convert(e.locationInWindow, from: nil),
+                                                    in: preview.frame, aspect: aspect) else { return }
         let delta = e.scrollingDeltaY * (e.isDirectionInvertedFromDevice ? -1 : 1)
         wheelFraction += e.hasPreciseScrollingDeltas ? delta/12 : delta
-        let steps = Int(wheelFraction)
-        if steps != 0 { wheelFraction -= CGFloat(steps);serial.mouse(lastPoint,buttons:buttons,wheel:steps) }
+        let steps = Int8(clamping: Int(wheelFraction))
+        if steps != 0 { wheelFraction -= CGFloat(steps); serial.mouse(point, buttons: buttons, wheel: Int(steps)) }
     }
     // Apple virtual key codes mapped to USB HID keyboard usages.
     private static let usages:[UInt16:UInt8] = [
@@ -148,18 +176,44 @@ final class PixelView: NSView {
         if f.contains(.command){m |= 8}
         return m
     }
-    override func flagsChanged(with e:NSEvent) {
-        guard live else{return}
-        if e.keyCode == 57 { serial.keyboard(flags(e),[57]);serial.keyboard(flags(e),keys);return }
-        modifiers=flags(e);serial.keyboard(modifiers,keys)
+    override func flagsChanged(with event: NSEvent) {
+        heldBeforeFocus.formIntersection(event.modifierFlags)
+        guard routesInput, heldBeforeFocus.isEmpty else { return }
+        if event.keyCode == 57 {
+            serial.keyboard(flags(event), [57])
+            serial.keyboard(flags(event), keys)
+        } else if !keys.isEmpty || modifiers != 0 {
+            modifiers = flags(event)
+            serial.keyboard(modifiers, keys)
+        }
     }
-    override func keyDown(with e:NSEvent) {
-        guard live,let k=Self.usages[e.keyCode],!e.isARepeat else{return}
-        if !keys.contains(k){keys.append(k)}
-        modifiers=flags(e);serial.keyboard(modifiers,keys)
+
+    // AppKit sends Command combinations through key equivalents before keyDown.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard routesInput, event.modifierFlags.contains(.command),
+              let key = Self.usages[event.keyCode], (30...39).contains(key) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        keyDown(with: event)
+        return true
     }
-    override func keyUp(with e:NSEvent) {
-        guard live,let k=Self.usages[e.keyCode] else{return}
-        keys.removeAll{$0==k};modifiers=flags(e);serial.keyboard(modifiers,keys)
+
+    override func keyDown(with event: NSEvent) {
+        heldBeforeFocus.formIntersection(event.modifierFlags)
+        guard routesInput, heldBeforeFocus.isEmpty, let key = Self.usages[event.keyCode],
+              !event.isARepeat, !keys.contains(key), keys.count < 6 else { return }
+        let next = flags(event)
+        if next != modifiers && next != 0 { serial.keyboard(next, keys) }
+        guard routesInput else { return }
+        keys.append(key)
+        modifiers = next
+        serial.keyboard(modifiers, keys)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        guard routesInput, let key = Self.usages[event.keyCode], keys.contains(key) else { return }
+        keys.removeAll { $0 == key }
+        modifiers = flags(event)
+        serial.keyboard(modifiers, keys)
     }
 }

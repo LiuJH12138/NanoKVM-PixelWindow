@@ -2,9 +2,9 @@
 
 <p align="center"><strong>用 Mac 的键鼠操作旁边的 Windows，把它的桌面放进一扇无边框窗口。</strong></p>
 
-<p align="center"><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/latest">v1.2.1</a> &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Intel 和 Apple 芯片</p>
+<p align="center"><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/latest">v1.3.0</a> &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Intel 和 Apple 芯片</p>
 
-<p align="center"><strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.2.1/NanoKVM-PixelWindow-1.2.1-macOS-universal.dmg">下载 macOS 安装包</a></strong> · <a href="#快速上手">快速上手</a> · <a href="#从-mac-传文件到被控端">U 盘传文件</a> · <a href="#兼容范围与画质">画质排查</a></p>
+<p align="center"><strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg">下载 macOS 安装包</a></strong> · <a href="#快速上手">快速上手</a> · <a href="#从-mac-传文件到被控端">U 盘传文件</a> · <a href="#兼容范围与画质">画质排查</a></p>
 
 ![Mac 桌面上的被控端窗口从左下移到右上，随后等比放大，最后恢复原生大小。](Assets/WindowGestures.webp)
 
@@ -41,8 +41,13 @@ Mac 的显示器继续接在 Mac 上。需要在另一块显示器直接看同�
 | 操作被控电脑 | 在画面内点击、打字或滚动，画面内的双击也会传给被控端 |
 | 移动整个窗口 | 按住 **Option** 拖动画面 |
 | 等比放大或缩小 | 拖动任意边缘或角 |
+| 放大局部细节 | 先把鼠标移到要看的位置，再选「控制 → 局部放大 2×」。再次从菜单退出局部放大 |
 | 恢复原生像素大小 | 双击窗口边缘或角。桌面空间不足时会等比缩小 |
 | 关闭窗口或退出应用 | **Command + W** 或 **Command + Q** |
+
+「控制」菜单分别显示画面与键鼠的状态。画面在线但键鼠离线时，窗口也会提示，可直接点「重连键鼠」。如果断线时正在输入，请先核对被控端已收到的内容，再从缺失处继续。
+
+窗口有焦点时，**Command** 对应 Windows 键，**Option** 对应 Alt。打开 Mac 上的菜单、弹窗或切走窗口会释放按键并暂停转发。Windows 中按键的字符由被控机当前的键盘布局和输入法决定。输入英文公式时可先切到 Windows 的英文布局。需要原样带过去的中文、全角标点、换行或前导空格，可以保存为 UTF-8 文本文件，经下文的 U 盘流程传到 Windows 后打开和复制。
 
 ## 从 Mac 传文件到被控端
 
@@ -79,4 +84,4 @@ open "$PWD/.build/NanoKVM 原生窗口.app"
 
 PixelWindow 作者为 [LiuJH12138](https://github.com/LiuJH12138)。NanoKVM-USB 硬件及官方软件由 Sipeed 提供，也可以按官方教程在本机运行浏览器版。[产品介绍](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/introduction.html) · [NanoKVM-USB 仓库](https://github.com/sipeed/NanoKVM-USB) · [浏览器版部署教程](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/deployment.html)
 
-[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.2.1/NanoKVM-PixelWindow-1.2.1-macOS-universal.dmg
+[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg

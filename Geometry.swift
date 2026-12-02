@@ -65,3 +65,21 @@ struct ResizeHandle: Equatable {
         return NSRect(x: anchorX + (x-1)*width/2, y: anchorY + (y-1)*height/2, width: width, height: height)
     }
 }
+
+/// Map the displayed image, including its aspect-fit margins, to absolute HID coordinates.
+func videoPosition(_ point: CGPoint, in bounds: CGRect, aspect: CGFloat) -> CGPoint? {
+    guard bounds.width > 0, bounds.height > 0, aspect > 0 else { return nil }
+    let width = min(bounds.width, bounds.height * aspect)
+    let height = width / aspect
+    let left = bounds.midX - width / 2
+    let bottom = bounds.midY - height / 2
+    // Clamp margins so a drag that leaves the image still releases the button.
+    return CGPoint(x: min(1, max(0, (point.x - left) / width)),
+                   y: min(1, max(0, 1 - (point.y - bottom) / height)))
+}
+
+func videoViewport(in bounds: CGRect, magnifiedAt anchor: CGPoint?) -> CGRect {
+    guard let anchor else { return bounds }
+    return CGRect(x: bounds.minX - bounds.width * anchor.x, y: bounds.minY - bounds.height * anchor.y,
+                  width: bounds.width * 2, height: bounds.height * 2)
+}
