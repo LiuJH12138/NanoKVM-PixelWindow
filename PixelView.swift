@@ -12,7 +12,9 @@ final class PixelView: NSView {
     private var keys: [UInt8] = []
     private var buttons: UInt8 = 0
     private var tracking: NSTrackingArea?
+    private var commandKeyUpMonitor: Any?
     private var modifiers: UInt8 = 0
+    private var physicalModifiers: UInt8 = 0
     private var wheelFraction: CGFloat = 0
     private var hover = CGPoint(x: 0.5, y: 0.5)
     private var magnifiedAt: CGPoint?
@@ -22,6 +24,7 @@ final class PixelView: NSView {
     var onDropFiles: (([URL]) -> Bool)?
     var onResize: ((CGFloat) -> Void)?
     var onRestore: (() -> Void)?
+    var onPasteText: ((String?) -> Void)?
     var aspect: CGFloat = 16.0 / 9.0
     var live = false
     var inputPaused = false
@@ -43,6 +46,22 @@ final class PixelView: NSView {
         layer?.addSublayer(preview)
     }
     required init?(coder: NSCoder) { fatalError() }
+    deinit {
+        if let commandKeyUpMonitor { NSEvent.removeMonitor(commandKeyUpMonitor) }
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let commandKeyUpMonitor { NSEvent.removeMonitor(commandKeyUpMonitor) }
+        commandKeyUpMonitor = nil
+        guard window != nil else { return }
+        // AppKit normally consumes key-up while Command is held.
+        commandKeyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            guard let self, event.modifierFlags.contains(.command),
+                  event.window == nil || event.window === self.window,
+                  self.releaseKey(event) else { return event }
+            return nil
+        }
+    }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     private func files(from board: NSPasteboard) -> [URL] {
@@ -88,7 +107,7 @@ final class PixelView: NSView {
     }
     func releaseInput() {
         drag = nil
-        keys.removeAll(); buttons=0; modifiers=0; wheelFraction=0
+        keys.removeAll(); buttons=0; modifiers=0; physicalModifiers=0; wheelFraction=0
         heldBeforeFocus = NSEvent.modifierFlags.intersection(routedModifiers)
         serial.resetInput()
     }
@@ -179,17 +198,28 @@ final class PixelView: NSView {
     override func flagsChanged(with event: NSEvent) {
         heldBeforeFocus.formIntersection(event.modifierFlags)
         guard routesInput, heldBeforeFocus.isEmpty else { return }
+        let previous = physicalModifiers
+        physicalModifiers = flags(event)
         if event.keyCode == 57 {
-            serial.keyboard(flags(event), [57])
-            serial.keyboard(flags(event), keys)
-        } else if !keys.isEmpty || modifiers != 0 {
-            modifiers = flags(event)
+            serial.keyboard(modifiers, [57])
+            serial.keyboard(modifiers, keys)
+        } else if previous != physicalModifiers && modifiers != physicalModifiers &&
+                    (!keys.isEmpty || modifiers != 0) {
+            if modifiers & ~physicalModifiers & 8 != 0 && !keys.isEmpty {
+                keys.removeAll()
+                serial.keyboard(modifiers, [])
+            }
+            modifiers = physicalModifiers
             serial.keyboard(modifiers, keys)
         }
     }
 
     // AppKit sends Command combinations through key equivalents before keyDown.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if routesInput && isMacPaste(event) {
+            if !event.isARepeat { paste(nil) }
+            return true
+        }
         guard routesInput, event.modifierFlags.contains(.command),
               let key = Self.usages[event.keyCode], (30...39).contains(key) else {
             return super.performKeyEquivalent(with: event)
@@ -200,6 +230,10 @@ final class PixelView: NSView {
 
     override func keyDown(with event: NSEvent) {
         heldBeforeFocus.formIntersection(event.modifierFlags)
+        if routesInput && isMacPaste(event) {
+            if !event.isARepeat { paste(nil) }
+            return
+        }
         guard routesInput, heldBeforeFocus.isEmpty, let key = Self.usages[event.keyCode],
               !event.isARepeat, !keys.contains(key), keys.count < 6 else { return }
         let next = flags(event)
@@ -211,9 +245,24 @@ final class PixelView: NSView {
     }
 
     override func keyUp(with event: NSEvent) {
-        guard routesInput, let key = Self.usages[event.keyCode], keys.contains(key) else { return }
+        _ = releaseKey(event)
+    }
+
+    private func releaseKey(_ event: NSEvent) -> Bool {
+        guard routesInput, let key = Self.usages[event.keyCode], keys.contains(key) else { return false }
         keys.removeAll { $0 == key }
-        modifiers = flags(event)
+        modifiers = flags(event) & (keys.isEmpty ? physicalModifiers : modifiers)
         serial.keyboard(modifiers, keys)
+        return true
+    }
+
+    private func isMacPaste(_ event: NSEvent) -> Bool {
+        event.keyCode == 9 && event.modifierFlags.intersection(routedModifiers) == .command
+    }
+
+    @objc func paste(_ sender: Any?) {
+        guard routesInput else { return }
+        releaseInput()
+        onPasteText?(NSPasteboard.general.string(forType: .string))
     }
 }

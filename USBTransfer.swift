@@ -41,6 +41,12 @@ struct USBVolume {
 
 /// Keep the batch hidden until every copy succeeds. Publish it with one rename on the same volume.
 struct USBBatch {
+    static func writeClipboardText(_ text: String, in directory: URL) throws -> URL {
+        let file = directory.appendingPathComponent("剪贴板.txt")
+        try Data(text.utf8).write(to: file, options: .atomic)
+        return file
+    }
+
     static func copy(_ sources: [URL], to root: URL, device: dev_t, validate: () throws -> Void) throws -> URL {
         let fm = FileManager.default
         guard !sources.isEmpty else { throw TransferProblem("请从 Finder 拖入文件或文件夹。") }
@@ -100,10 +106,52 @@ final class USBTransfer {
     let window: NSWindow
     private let diskKey = "TransferVolumeUUID"
     private var selectedMount: USBVolume?
+    private var clipboardDirectory: URL?
     private var savedUUID: String? { UserDefaults.standard.string(forKey: diskKey) }
     private(set) var busy = false
     var canDrop: Bool { !busy && window.attachedSheet == nil }
     init(window: NSWindow) { self.window = window }
+
+    func offerClipboard(_ text: String?) {
+        guard canDrop else { return }
+        guard let text, !text.isEmpty else {
+            alert("剪贴板没有文本", "请先在 Mac 上复制要传送的文字。")
+            return
+        }
+        let panel = NSAlert()
+        panel.messageText = "通过中转 U 盘传送剪贴板文本？"
+        panel.informativeText = "应用会保存一份 UTF-8 文本。U 盘安全推出后，拨到 T，在 Windows 打开文件再复制。"
+        panel.addButton(withTitle: "传到中转 U 盘")
+        panel.addButton(withTitle: "取消")
+        panel.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            // AppKit still counts the confirmation sheet as attached inside its completion handler.
+            DispatchQueue.main.async { self.stageClipboard(text) }
+        }
+    }
+
+    private func stageClipboard(_ text: String) {
+        guard canDrop else { return }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            let file = try USBBatch.writeClipboardText(text, in: directory)
+            if accept([file]) { clipboardDirectory = directory }
+            else { try? FileManager.default.removeItem(at: directory) }
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            alert("无法准备剪贴板文本", error.localizedDescription)
+        }
+    }
+
+    private func finish() {
+        if let clipboardDirectory {
+            try? FileManager.default.removeItem(at: clipboardDirectory)
+            self.clipboardDirectory = nil
+        }
+        busy = false
+    }
 
     @discardableResult
     func accept(_ urls: [URL]) -> Bool {
@@ -116,7 +164,7 @@ final class USBTransfer {
                 if matches.count == 1 {
                     self.start(urls, volume: matches[0])
                 } else {
-                    self.busy = false
+                    self.finish()
                     self.alert("找不到已选的中转 U 盘", "请接回原 U 盘，拨到 H 后重新拖入。要换盘，请使用「控制 → 选择中转 U 盘」。")
                 }
             } else if let selected = self.selectedMount, selected.stillMounted() {
@@ -136,7 +184,7 @@ final class USBTransfer {
 
     private func choose(from disks: [USBVolume], sources: [URL]) {
         guard !disks.isEmpty else {
-            busy = false
+            finish()
             alert("没有可写的 USB 存储盘", "把 U 盘插到 NanoKVM 的 USB-A 口，将拨键切到 H，等 Finder 显示 U 盘后再试。")
             return
         }
@@ -149,11 +197,11 @@ final class USBTransfer {
         panel.addButton(withTitle: sources.isEmpty ? "选择" : "复制到此盘")
         panel.addButton(withTitle: "取消")
         panel.beginSheetModal(for: window) { response in
-            guard response == .alertFirstButtonReturn else { self.busy = false; return }
+            guard response == .alertFirstButtonReturn else { self.finish(); return }
             let volume = disks[list.indexOfSelectedItem]
             self.selectedMount = volume
             UserDefaults.standard.set(volume.uuid, forKey: self.diskKey)
-            if sources.isEmpty { self.busy = false }
+            if sources.isEmpty { self.finish() }
             else { self.start(sources, volume: volume) }
         }
     }
@@ -178,7 +226,7 @@ final class USBTransfer {
             DispatchQueue.main.async {
                 self.window.endSheet(progress)
                 progress.orderOut(nil)
-                self.busy = false
+                self.finish()
                 switch result {
                 case .success(let name):
                     self.selectedMount = nil

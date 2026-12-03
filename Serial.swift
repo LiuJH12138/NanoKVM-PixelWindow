@@ -16,8 +16,10 @@ final class KVMSerial {
     private var offset = 0
     private var lastWrite: TimeInterval = 0
     private var lastReport: TimeInterval = 0
+    private var keyboardReadyAt: TimeInterval = 0
+    private var reportedKeys: ArraySlice<UInt8> = []
     private var nextProbe: TimeInterval = 0
-    private var probeDeadline: TimeInterval?
+    private var pendingReply: (command: UInt8, deadline: TimeInterval)?
     private var replies: [UInt8] = []
     private var pointer = CGPoint(x: 0.5, y: 0.5)
     private let pathKey = "KVMSerialPath"
@@ -63,9 +65,11 @@ final class KVMSerial {
         fd = port; error = ""
         tcflush(port, TCIOFLUSH)
         lastReport = 0
+        keyboardReadyAt = 0
+        reportedKeys = []
         nextProbe = 0
         resetInput()
-        let service = Timer(timeInterval: 0.008, repeats: true) { [weak self] _ in self?.service() }
+        let service = Timer(timeInterval: 0.004, repeats: true) { [weak self] _ in self?.service() }
         RunLoop.main.add(service, forMode: .common)
         timer = service
     }
@@ -75,7 +79,7 @@ final class KVMSerial {
         timer = nil
         frames.removeAll()
         offset = 0
-        probeDeadline = nil
+        pendingReply = nil
         ready = false
         replies.removeAll()
         guard fd >= 0 else { return }
@@ -111,11 +115,13 @@ final class KVMSerial {
         let now = ProcessInfo.processInfo.systemUptime
         if port.revents & Int16(POLLIN) != 0 { readReplies() }
         guard connected else { return }
-        if let deadline = probeDeadline, now > deadline {
-            fail("键鼠设备未响应，输入可能未完成。请检查连接后重连。")
+        if let pendingReply {
+            if now > pendingReply.deadline {
+                fail("键鼠设备未确认输入，输入可能未完成。请检查连接后重连。")
+            }
             return
         }
-        if probeDeadline == nil && now >= nextProbe && frames.count < 16 &&
+        if now >= nextProbe && frames.count < 16 &&
             !frames.contains(where: { $0.bytes[3] == 1 }) {
             send(1, [])
             nextProbe = now + 0.5
@@ -126,7 +132,8 @@ final class KVMSerial {
             return
         }
         guard port.revents & Int16(POLLOUT) != 0,
-              offset != 0 || now - lastReport >= 0.010 else { return }
+              offset != 0 || (now - lastReport >= 0.010 &&
+                              (frame.bytes[3] != 2 || now >= keyboardReadyAt)) else { return }
         let count = frame.bytes.withUnsafeBytes {
             Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset)
         }
@@ -141,7 +148,15 @@ final class KVMSerial {
             frames.removeFirst()
             offset = 0
             lastReport = now
-            if frame.bytes[3] == 1 { probeDeadline = now + 1.5 }
+            pendingReply = (frame.bytes[3], now + 0.5)
+            if frame.bytes[3] == 2 {
+                let down = frame.bytes[7..<13]
+                // A serial acknowledgment can arrive before Windows polls the new key state.
+                if down.contains(where: { $0 != 0 && !reportedKeys.contains($0) }) {
+                    keyboardReadyAt = now + 0.024
+                }
+                reportedKeys = down
+            }
         }
     }
 
@@ -162,8 +177,15 @@ final class KVMSerial {
                 replies.removeFirst()
                 continue
             }
-            if packet[3] == 0x81 && length == 14 && packet[5] >= 0x30 {
-                probeDeadline = nil
+            replies.removeFirst(length)
+            guard let pending = pendingReply, packet[3] & 0x3f == pending.command else { continue }
+            guard packet[3] == (pending.command | 0x80),
+                  pending.command == 1 ? length == 14 && packet[5] >= 0x30 : length == 7 && packet[5] == 0 else {
+                fail("键鼠设备返回发送错误，输入可能未完成。请检查连接后重连。")
+                return
+            }
+            pendingReply = nil
+            if pending.command == 1 {
                 if packet[6] == 0 {
                     fail("未检测到被控机的 USB 键鼠连接，输入可能未完成。请检查 Target USB 后重连。")
                     return
@@ -173,7 +195,6 @@ final class KVMSerial {
                     onChange?()
                 }
             }
-            replies.removeFirst(length)
         }
     }
 
@@ -185,7 +206,7 @@ final class KVMSerial {
             frames[frames.count - 1] = (frame, true)
             return
         }
-        guard frames.count < 128 else {
+        guard frames.count < 256 else {
             fail("键鼠输入积压，输入可能未完成。请检查后重连。")
             return
         }

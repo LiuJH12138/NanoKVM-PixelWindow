@@ -34,6 +34,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         window.isReleasedWhenClosed=false;window.acceptsMouseMovedEvents=true
         video=PixelView(session:capture.session,serial:serial)
         transfer = USBTransfer(window: window)
+        video.onPasteText = { [weak self] text in self?.transfer.offerClipboard(text) }
         video.canDropFiles = { [weak self] in self?.transfer.canDrop == true }
         video.onDropFiles = { [weak self] urls in self?.transfer.accept(urls) == true }
         video.onResize = { [weak self] width in
