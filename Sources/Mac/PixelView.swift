@@ -53,6 +53,7 @@ final class PixelView: NSView {
     var onResize: ((CGFloat) -> Void)?
     var onAdjustmentChanged: (() -> Void)?
     var onCancelTyping: (() -> Void)?
+    var onActivate: (() -> Void)?
     var aspect: CGFloat = 16.0 / 9.0
     var magnified: Bool { magnifiedAt != nil }
     var isAdjustingWindow: Bool { move.moving || resize != nil }
@@ -113,6 +114,11 @@ final class PixelView: NSView {
                   event.window == nil || event.window === self.window, self.releaseKey(event) else { return event }
             return nil
         }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onActivate?()
+        return true
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -233,6 +239,7 @@ final class PixelView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         let edge = handle(at: point, activating: activating)
         if activating {
+            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(self)
         }

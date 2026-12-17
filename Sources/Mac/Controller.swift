@@ -299,6 +299,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         canvas.onAdjustmentChanged = { [weak self] in self?.refresh() }
         canvas.onRestore = { [weak self] in self?.restoreNativeSize() }
         canvas.onCancelTyping = { [weak self] in self?.cancelTyping() }
+        canvas.onActivate = { [weak self] in self?.focusCanvas() }
         window.contentView = canvas
         window.delegate = self
         let hud = StatusHUD(canvas: canvas, controller: self)
@@ -350,7 +351,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self.refresh()
         }
         focusCanvas()
-        NSApp.activate()
         refresh()
         serial.startHotplugMonitor()
         capture.start()
@@ -363,6 +363,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func focusCanvas() {
         guard let window, let canvas, window.attachedSheet == nil, !exitPending else { return }
+        NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas)
         refresh()
