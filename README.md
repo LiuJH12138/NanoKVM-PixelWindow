@@ -2,9 +2,11 @@
 
 <p align="center"><strong>用 Mac 的键鼠操作旁边的 Windows，把它的桌面放进一扇无边框窗口。</strong></p>
 
-<p align="center"><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/latest">v1.3.0</a> &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Intel 和 Apple 芯片</p>
+<p align="center"><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.3.0">已发布 v1.3.0</a> &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Intel 和 Apple 芯片</p>
 
-<p align="center"><strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg">下载 macOS 安装包</a></strong> · <a href="#快速上手">快速上手</a> · <a href="#从-mac-传文件到被控端">U 盘传文件</a> · <a href="#兼容范围与画质">画质排查</a></p>
+<p align="center"><strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg">下载 v1.3.0 安装包</a></strong> · <a href="#快速上手">快速上手</a> · <a href="#从-mac-传文件到被控端">U 盘传文件</a> · <a href="#兼容范围与画质">画质排查</a></p>
+
+当前源码分支是 **v1.4.0 预览版**。想试试[新功能](#源码预览版的新功能)，可以按下方步骤[从源码构建](#在-mac-上构建和运行)。
 
 ![Mac 桌面上的被控端窗口从左下移到右上，随后等比放大，最后恢复原生大小。](Assets/WindowGestures.webp)
 
@@ -30,7 +32,7 @@
 
 Mac 的显示器继续接在 Mac 上。需要在另一块显示器直接看同一路被控画面时，再连接 NanoKVM 的 HDMI 环出。[Sipeed 官方接线教程](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/quick_start.html)
 
-**2. 在 Mac 上安装。** [下载通用 DMG][dmg]，打开后将「NanoKVM 原生窗口」拖入「应用程序」。当前安装包采用本地临时签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请先确认下载来源。[版本说明与校验值](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/latest) · [Apple 首次打开说明](https://support.apple.com/zh-cn/102445)
+**2. 在 Mac 上安装。** [下载 v1.3.0 通用 DMG][dmg]，打开后将「NanoKVM 原生窗口」拖入「应用程序」。当前安装包采用本地临时签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请先确认下载来源。[版本说明与校验值](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.3.0) · [Apple 首次打开说明](https://support.apple.com/zh-cn/102445)
 
 **3. 打开画面并接通键鼠。** 首次启动时允许摄像头权限，macOS 会把 USB 采集卡识别为摄像头。看到被控桌面后，从 Mac 菜单栏的「控制」选中 NanoKVM 对应的串口，再在窗口内点击或打字。应用会记住这个选择。如果串口被官方浏览器版占用，先关闭对应的控制页。
 
@@ -38,7 +40,7 @@ Mac 的显示器继续接在 Mac 上。需要在另一块显示器直接看同�
 
 | 想做什么 | 怎么操作 |
 | --- | --- |
-| 操作被控电脑 | 在画面内点击、打字或滚动，画面内的双击也会传给被控端 |
+| 操作被控电脑 | 窗口激活后，在画面内点击、打字或滚动，画面内的双击也会传给被控端 |
 | 移动整个窗口 | 按住 **Option** 拖动画面 |
 | 等比放大或缩小 | 拖动任意边缘或角 |
 | 放大局部细节 | 先把鼠标移到要看的位置，再选「控制 → 局部放大 2×」。再次从菜单退出局部放大 |
@@ -50,6 +52,20 @@ Mac 的显示器继续接在 Mac 上。需要在另一块显示器直接看同�
 窗口有焦点时，**Command** 对应 Windows 键，**Option** 对应 Alt。打开 Mac 上的菜单、弹窗或切走窗口会释放按键并暂停转发。Windows 中按键的字符由被控机当前的键盘布局和输入法决定，输入英文公式时可先切到 Windows 的英文布局。
 
 按 **Control + V** 使用 Windows 自己的剪贴板。按 **Command + V** 可将 Mac 剪贴板文字通过中转 U 盘传送。确认后，应用把中文、全角标点、换行及空格原样写入 UTF-8 文本。等 U 盘安全推出，把拨键切到 **T**，在 Windows 打开文本并复制到目标软件。要把多行文字放在 Excel 的同一个单元格里，先按 **F2** 进入编辑，再按 **Control + V**。
+
+## 源码预览版的新功能
+
+**断线重连。** 拔插设备或将 Mac 从睡眠中唤醒后，v1.4.0 会尝试自动恢复画面和键鼠。也可以在「控制」菜单里分别选择视频设备和键鼠串口，单独点「重连画面」或「重连键鼠」。切换串口或退出应用前，PixelWindow 会先尝试通知被控机松开所有按键和鼠标按钮。
+
+**从 Finder 切回窗口。** 窗口未激活时，第一次点击只激活窗口，避免误点 Windows 里的按钮。左上角的小提示会显示转发状态，暂停时会说明原因，给底部的任务栏留出空间。
+
+**把窗口放在顺手的位置。** 我把 Windows 放在 Finder 旁边时，可以选「锁定窗口尺寸」，把边缘和四角也留给被控机。应用会记住缩放比例，想按原生像素显示时，选「恢复原生大小 (1:1)」。还可以按需打开「窗口置顶」和「在所有桌面显示」。
+
+**发送特殊组合键。** 在「控制 → 发送特殊组合键」里可以直接选 `Ctrl+Alt+Del`、`Win+L`、`Alt+Tab`、`Print Screen`、`Ctrl+Shift+Esc` 或 `Win+Tab`。
+
+**从 Mac 传文字。** 只有一小段英文时，先在 Windows 里切到英文键盘布局，核对输入位置和剪贴板内容，再选「控制 → 将剪贴板英文文本逐字键入…」。这种方式模拟按键，只支持 ASCII 文本。
+
+中文或多行文字仍可用 **Command + V**，确认后通过中转 U 盘传递 UTF-8 文件。勾选旧版 Windows 兼容选项后，文本会用 CRLF 换行，文件开头会加上 UTF-8 BOM。向 U 盘复制时会按字节显示进度，途中可以取消。
 
 ## 从 Mac 传文件到被控端
 
@@ -73,14 +89,23 @@ Mac 的显示器继续接在 Mac 上。需要在另一块显示器直接看同�
 
 ## 在 Mac 上构建和运行
 
-工程使用 Swift、AppKit、AVFoundation 和 IOKit。部署目标为 macOS 14 或更新版本，编译需要包含 macOS 15 或更新 SDK 的 Xcode 工具链。脚本会为当前 Mac 的处理器架构编译并在本地签名。
+工程使用 Swift、AppKit、AVFoundation 和 IOKit。部署目标为 macOS 14 或更新版本，编译需要包含 macOS 15 或更新 SDK 的 Xcode 工具链。在这份预览版源码的根目录打开终端，先跑测试，再为当前 Mac 构建并打开应用。
 
 ```sh
-git clone https://github.com/LiuJH12138/NanoKVM-PixelWindow.git
-cd NanoKVM-PixelWindow
-./build.sh "$PWD/.build/NanoKVM 原生窗口.app"
-open "$PWD/.build/NanoKVM 原生窗口.app"
+./test.sh &&
+  ./build.sh "$PWD/.build/NanoKVM 原生窗口.app" &&
+  open "$PWD/.build/NanoKVM 原生窗口.app"
 ```
+
+`./test.sh` 会检查脚本和应用源码，运行单元测试和集成测试。用 `./test.sh --with-build` 还会在临时目录里构建一次并验证签名，结束后自动清理。
+
+要让同一个应用能在 Intel 和 Apple 芯片的 Mac 上运行，可以构建通用版。
+
+```sh
+./build.sh --universal "$PWD/.build/NanoKVM 通用版.app"
+```
+
+脚本会先在输出目录里组装新应用，完成本地签名并验证通过后再移到指定路径。已有同名应用时会停止。确认要替换时，加上 `--force`，例如 `./build.sh --force "$PWD/.build/NanoKVM 原生窗口.app"`。
 
 ## 项目与硬件
 
