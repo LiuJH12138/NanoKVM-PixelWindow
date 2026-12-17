@@ -285,6 +285,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         self.canvas = canvas
         transfer = USBTransfer(window: window)
         canvas.resizeLocked = defaults.bool(forKey: "resizeLocked")
+        canvas.allowsBackgroundInput = defaults.bool(forKey: "backgroundControl")
         canvas.onPasteText = { [weak self] text in self?.transfer?.offerClipboard(text) }
         canvas.canDropFiles = { [weak self] in
             guard let self else { return false }
@@ -399,14 +400,28 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     func windowDidChangeBackingProperties(_ notification: Notification) { fit() }
     func windowDidChangeScreen(_ notification: Notification) { fit() }
     func windowDidMove(_ notification: Notification) { saveFrame() }
+    func windowDidMiniaturize(_ notification: Notification) {
+        canvas?.cancelAdjustment()
+        canvas?.releaseInput()
+        refresh()
+    }
+    func windowDidDeminiaturize(_ notification: Notification) { refresh() }
     func windowDidBecomeKey(_ notification: Notification) { refresh() }
     func windowDidResignKey(_ notification: Notification) {
         canvas?.cancelAdjustment()
+        if defaults.bool(forKey: "backgroundControl") { canvas?.releaseInput() }
         refresh()
     }
+    func applicationDidHide(_ notification: Notification) {
+        canvas?.cancelAdjustment()
+        canvas?.releaseInput()
+        refresh()
+    }
+    func applicationDidUnhide(_ notification: Notification) { refresh() }
     func applicationDidBecomeActive(_ notification: Notification) { refresh() }
     func applicationDidResignActive(_ notification: Notification) {
         canvas?.cancelAdjustment()
+        if defaults.bool(forKey: "backgroundControl") { canvas?.releaseInput() }
         refresh()
     }
 
@@ -460,8 +475,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             guard pairing.matches(video, activePath: keyboard.activePath) else { return .pairingUnconfirmed }
         default: return .checkingKeyboard
         }
-        guard NSApp.isActive, window.isKeyWindow, !NSScreen.screens.isEmpty else { return .windowInactive }
-        guard window.firstResponder === canvas else { return .canvasUnfocused }
+        if defaults.bool(forKey: "backgroundControl") {
+            guard !NSApp.isHidden, window.isVisible, !window.isMiniaturized, !NSScreen.screens.isEmpty else { return .windowInactive }
+        } else {
+            guard NSApp.isActive, window.isKeyWindow, !NSScreen.screens.isEmpty else { return .windowInactive }
+            guard window.firstResponder === canvas else { return .canvasUnfocused }
+        }
         return typing == nil ? .forwarding : .typingText
     }
 
@@ -510,6 +529,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func refresh() {
         guard let window, let canvas, let hud else { return }
+        let background = defaults.bool(forKey: "backgroundControl")
+        canvas.allowsBackgroundInput = background
         let state = route(window: window, canvas: canvas)
         if typing != nil && state != .typingText { cancelTyping() }
         canvas.routingState = state
@@ -521,7 +542,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         let target = keyboard.connected ? (keyboard.targetAttached ? "被控机 USB 已连接" : "被控机 USB 未就绪") : "被控机 USB 状态未知"
         let port = pairing.path(for: video) ?? "未确认串口"
         var value = [videoLine, "串口 \(port)", keyboardLine, target]
-        if input != keyboardLine { value.append(input) }
+        if state == .forwarding && background && (!NSApp.isActive || !window.isKeyWindow) {
+            value.append("键鼠正在转发（后台）")
+        } else if input != keyboardLine {
+            value.append(input)
+        }
         canvas.updateAccessibilityValue(value.joined(separator: "，"))
         let status = !video.isLive && input != keyboardLine ? "\(keyboardLine) · \(input)" : input
         hud.display(videoLine: videoLine, inputLine: status, retryCapture: videoNeedsRetry,
@@ -594,6 +619,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             .toolTip = "转发时，画面边缘也可操作被控机"
         item(menu, "窗口置顶", action: #selector(toggleFloating), checked: window.level == .floating)
         item(menu, "在所有桌面显示", action: #selector(toggleSpaces), checked: window.collectionBehavior.contains(.canJoinAllSpaces))
+        item(menu, "允许后台转发", action: #selector(toggleBackgroundControl),
+             checked: defaults.bool(forKey: "backgroundControl"))
+            .toolTip = "窗口在后台可见时也接收直接发给本应用的键鼠操作，不抢占前台焦点"
         menu.addItem(.separator())
         let ready = route(window: window, canvas: canvas, ignoringMenu: true).allowsForwarding
         let keys = submenu("发送特殊组合键")
@@ -671,6 +699,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     @objc private func toggleMagnification() { canvas?.toggleMagnification() }
     @objc private func chooseDrive() { transfer?.chooseDrive() }
+
+    @objc private func toggleBackgroundControl() {
+        let enabled = !defaults.bool(forKey: "backgroundControl")
+        defaults.set(enabled, forKey: "backgroundControl")
+        canvas?.allowsBackgroundInput = enabled
+        if !enabled { canvas?.releaseInput() }
+        refresh()
+    }
 
     @objc private func toggleResizeLock() {
         guard let canvas else { return }

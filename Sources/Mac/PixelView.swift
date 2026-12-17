@@ -37,6 +37,7 @@ final class PixelView: NSView {
     private var input = InputState()
     private var tracking: NSTrackingArea?
     private var keyUpMonitor: Any?
+    private var backgroundKeyMonitor: Any?
     private var activation: (number: Int, timestamp: TimeInterval)?
     private var hover = CGPoint(x: 0.5, y: 0.5)
     private var magnifiedAt: CGPoint?
@@ -60,6 +61,7 @@ final class PixelView: NSView {
     var resizeLocked = false {
         didSet { window?.invalidateCursorRects(for: self) }
     }
+    var allowsBackgroundInput = false
     var routingState: InputRoutingState = .waitingForVideo {
         didSet {
             guard oldValue != routingState else { return }
@@ -94,6 +96,7 @@ final class PixelView: NSView {
 
     deinit {
         if let keyUpMonitor { NSEvent.removeMonitor(keyUpMonitor) }
+        if let backgroundKeyMonitor { NSEvent.removeMonitor(backgroundKeyMonitor) }
     }
 
     func updateAccessibilityValue(_ value: String) {
@@ -106,7 +109,9 @@ final class PixelView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let keyUpMonitor { NSEvent.removeMonitor(keyUpMonitor) }
+        if let backgroundKeyMonitor { NSEvent.removeMonitor(backgroundKeyMonitor) }
         keyUpMonitor = nil
+        backgroundKeyMonitor = nil
         guard window != nil else { return }
         // AppKit may consume keyUp for a key equivalent while Command remains held.
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
@@ -114,6 +119,31 @@ final class PixelView: NSView {
                   event.window == nil || event.window === self.window, self.releaseKey(event) else { return event }
             return nil
         }
+        // When opt-in background forwarding is enabled, AppKit drops key events
+        // posted to this inactive process because NSApp.keyWindow is nil.
+        backgroundKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let self, self.isBackgroundForwardingReady,
+                  event.window == nil || event.window === self.window else { return event }
+            switch event.type {
+            case .flagsChanged:
+                self.flagsChanged(with: event)
+                return nil
+            case .keyDown:
+                if !self.performKeyEquivalent(with: event) { self.keyDown(with: event) }
+                return nil
+            case .keyUp:
+                self.keyUp(with: event)
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private var isBackgroundForwardingReady: Bool {
+        guard allowsBackgroundInput, routesInput, !NSApp.isHidden, let window,
+              window.attachedSheet == nil, window.isVisible, !window.isMiniaturized else { return false }
+        return !NSApp.isActive || !window.isKeyWindow
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -233,8 +263,9 @@ final class PixelView: NSView {
 
     private func down(_ event: NSEvent, button: UInt8) {
         guard let window, window.attachedSheet == nil else { return }
-        let activating = !window.isKeyWindow || window.firstResponder !== self || !NSApp.isActive ||
-            (activation?.number == event.eventNumber && activation?.timestamp == event.timestamp)
+        let backgroundReady = allowsBackgroundInput && routesInput && window.isVisible && !window.isMiniaturized
+        let activating = !backgroundReady && (!window.isKeyWindow || window.firstResponder !== self || !NSApp.isActive ||
+            (activation?.number == event.eventNumber && activation?.timestamp == event.timestamp))
         activation = nil
         let point = convert(event.locationInWindow, from: nil)
         let edge = handle(at: point, activating: activating)
