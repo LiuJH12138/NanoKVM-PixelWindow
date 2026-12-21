@@ -1,119 +1,269 @@
-<h1 align="center"><img src="Assets/AppIcon.png" width="48" height="48" align="middle" alt=""> NanoKVM PixelWindow</h1>
+<div align="center">
 
-<p align="center"><strong>用 Mac 的键鼠操作旁边的 Windows，把它的桌面放进一扇无边框窗口。</strong></p>
+<img src="Assets/AppIcon.png" width="104" height="104" alt="NanoKVM PixelWindow App Icon" />
 
-<p align="center"><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.3.0">已发布 v1.3.0</a> &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Intel 和 Apple 芯片</p>
+# NanoKVM PixelWindow
 
-<p align="center"><strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg">下载 v1.3.0 安装包</a></strong> · <a href="#快速上手">快速上手</a> · <a href="#从-mac-传文件到被控端">U 盘传文件</a> · <a href="#兼容范围与画质">画质排查</a></p>
+**用 Mac 的键鼠操作旁边的 Windows，把它的桌面放进一扇 60 Hz 无边框原生像素窗口。**
 
-当前源码分支是 **v1.4.0 预览版**。想试试[新功能](#源码预览版的新功能)，可以按下方步骤[从源码构建](#在-mac-上构建和运行)。
+简体中文 · [English](README_EN.md)
 
-![Mac 桌面上的被控端窗口从左下移到右上，随后等比放大，最后恢复原生大小。](Assets/WindowGestures.webp)
+<p>
+  <a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/latest">
+    <img src="https://img.shields.io/github/v/release/LiuJH12138/NanoKVM-PixelWindow?style=flat-square&logo=github&color=2563EB&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/macOS-14.0%2B-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
+  <img src="https://img.shields.io/badge/Universal-Apple%20Silicon%20%26%20Intel-0891B2?style=flat-square" alt="Universal Binary" />
+  <img src="https://img.shields.io/badge/Swift-Zero%20Dependencies-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift Zero Dependencies" />
+  <a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/stargazers">
+    <img src="https://img.shields.io/github/stars/LiuJH12138/NanoKVM-PixelWindow?style=flat-square&color=EAB308" alt="GitHub Stars" />
+  </a>
+</p>
 
-**Sipeed NanoKVM-USB** 负责采集被控机的 HDMI 画面，并通过 USB 把键鼠输入送回去。**PixelWindow** 是运行在 Mac 本地的第三方客户端。按住 **Option** 拖动画面，就能把 Windows 挪到 Finder 旁边。拖动边角可以等比缩放。
+<p>
+  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg">下载 v1.3.0 通用 DMG</a></strong>
+  &nbsp;·&nbsp; <a href="#核心特性">核心特性</a>
+  &nbsp;·&nbsp; <a href="#快速上手">硬件接线</a>
+  &nbsp;·&nbsp; <a href="#操控与快捷键速查">操控速查</a>
+  &nbsp;·&nbsp; <a href="#从-mac-传文件到被控端">U 盘传文件</a>
+  &nbsp;·&nbsp; <a href="#在-mac-上构建与运行">源码构建</a>
+  &nbsp;·&nbsp; <a href="#画质与兼容排查">常见问题</a>
+</p>
 
-## 本地控制与现场运维
+</div>
 
-| 什么时候用 | 这套连接能做什么 |
-| --- | --- |
-| 两台电脑共用一套桌面设备 | 显示器、键盘和鼠标继续接在 Mac 上。在采集窗口里操作 Windows，切回 Mac 应用就能继续手头的工作。 |
-| 被控机离线，或防火墙限制远程桌面 | 只要被控机仍有 HDMI 输出并接受 USB 键鼠，就能在现场查看画面、检查 IP 地址或恢复网络配置。被控机无需安装远控客户端。 |
-| 屏幕内容和文件需要留在本地 | 画面与键鼠输入通过线缆传递，无需云账号或中转服务器。传文件走自己选定的 U 盘，无需开放网络共享端口。 |
+> [!NOTE]
+> 当前 `main` 分支为 **v1.4.0 预览版**，已完整升级 **60 Hz `YUVS` 无损低延迟采集、Option 毛玻璃悬浮快捷条、离线 Vision OCR、独立掩码密码直输、Mac 办公顺手键位与 HDMI USB 音频监听**。想体验最新特性可直接[从源码构建](#在-mac-上构建与运行)，或下载 [v1.3.0 稳定安装包][dmg]。
+
+<p align="center">
+  <img src="Assets/WindowGestures.webp" width="100%" alt="Mac 桌面上的被控端窗口从左下移到右上，随后等比放大，最后恢复原生大小" />
+  <br />
+  <sub><em>按住 <kbd>Option</kbd> 拖动窗口，拖拽边角等比缩放并自动磁吸至 1:1 原生像素，双击边角一键复原。</em></sub>
+</p>
+
+---
+
+## 为什么做原生客户端？
+
+**Sipeed NanoKVM-USB** 通过 HDMI 采集画面、经 USB 转发键鼠，让被控机**无需联网、无需安装任何远控软件**即可被操作。**PixelWindow** 是专为 macOS 打造的第三方原生 Swift 客户端，把被控桌面变成像普通 Mac 窗口一样轻盈的工作区：
+
+| 对比维度 | 浏览器版 NanoKVM | NanoKVM PixelWindow (原生 macOS) |
+| :--- | :--- | :--- |
+| **窗口形态与清晰度** | 浏览器标签栏 + 工具栏占空间，缩放易发糊 | **100% 无边框逐像素窗口**，4K 2× 屏下 1080p 精准点对点渲染 |
+| **采集帧率与延迟** | 受浏览器视频解码管线与后台降频影响 | **AVFoundation 原生 60 Hz `YUVS`** + **IOKit ~6.5 ms HID 串口** |
+| **Mac 快捷键体验** | `⌘W` 易误关网页，`⌘C/V` 习惯割裂 | 内置 **Mac 办公顺手模式**（`⌘C/X/A/S/Z/W` 自动转 `Ctrl`，防误关窗口） |
+| **反向取字与排障** | 需手工抄写报错或外部截图工具 | 原生 **macOS Vision 离线框选/整屏 OCR**、1:1 原始帧截图与画面冻结 |
+| **密码与长文本输入** | 依赖剪贴板或逐字符粘贴 | **独立掩码密码框**（零剪贴板读取、禁写 U 盘）+ UTF-8 中转盘无损传文 |
+| **桌面协作工作流** | 难以与 Finder 并排贴靠 | 置顶、全桌面、贴靠布局、**仅查看防误触**、Finder 拖放传文件 |
+
+---
+
+## 核心特性
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Assets/features-bento-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="Assets/features-bento-light.svg" />
+    <img src="Assets/features-bento-light.svg" width="100%" alt="NanoKVM PixelWindow 核心特性总览" />
+  </picture>
+</p>
+
+- **纯净无边框桌面工作台** — 日常操控时界面零元素遮挡；按住 <kbd>Option</kbd> 唤出顶部毛玻璃快捷胶囊（实时分辨率、帧率、`CAPS`/`NUM` 硬件指示灯及高频动作，窄窗自动折叠，也可固定显示）；支持尺寸预设（`50%–150%` / 适配屏幕）、一键桌面贴靠（半屏/四角/居中）、沉浸全屏、窗口置顶、全桌面显示、锁定尺寸与菜单栏常驻图标。
+- **低延迟键鼠直通与断线自愈** — 直接通过 IOKit 驱动 CH340/CH9329 串口，拔插线缆或 Mac 休眠唤醒后自动重连画面与键鼠；切走焦点、打开菜单、切换串口或退出应用前自动发送全按键释放，防止远端卡键；支持**仅查看模式**防误触。
+- **双向信息流：离线 OCR、原始截图与安全文本/密码** — 从被控端取信息时，支持 **macOS Vision 本地离线识字**（中英混排，不联网）、1:1 原始采集帧 PNG 截图与**画面冻结**；向被控端发信息时，区分**普通文本面板**（支持预览编辑、显式确认多行逐字键入或一键 U 盘 UTF-8 / CRLF+BOM 传输）与**独立安全密码入口**（默认不读剪贴板、掩码输入、严格禁止落盘）。
+- **严格绑定的 HDMI USB 音频监听** — 独立 CoreAudio 会话并严格校验 NanoKVM 硬件 VID/PID，拔出时等待重连而绝不误切 Mac 内置麦克风；默认关闭，开启后支持“仅窗口活跃时播放，切走自动静音”。
+
+---
+
+## 硬件拓扑与适用场景
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Assets/topology-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="Assets/topology-light.svg" />
+    <img src="Assets/topology-light.svg" width="100%" alt="NanoKVM PixelWindow 本地硬件连接与数据流拓扑" />
+  </picture>
+</p>
+
+| 典型场景 | PixelWindow 带来的直接收益 |
+| :--- | :--- |
+| **双机共桌面办公 / 开发** | 显示器与键鼠继续接在 Mac 上，把 Windows 放在 Finder 或终端旁，切窗口即可无缝工作。 |
+| **内网隔离 / BIOS / 无网排障** | 只要被控机还有 HDMI 输出与 USB 接口，无需系统联网或安装任何远控客户端，即可现场查 IP、改配置、进 BIOS。 |
+| **数据留在本地桌面上** | 画面、键鼠、音频与中转 U 盘文件全部走物理线缆，零云账号、零中转服务器、无需开放网络共享端口。 |
+
+---
 
 ## 快速上手
 
-**1. 接好三根线。** 以下是我使用 Sipeed NanoKVM-USB 标准版连接 Windows 笔记本的方式。
+### 1. 接好三根物理线缆
 
-| 电脑端 | NanoKVM 端口 | 用途 |
-| --- | --- | --- |
-| 主控 Mac 的 USB | Host USB-C | 接收视频并发送键鼠操作 |
-| 被控电脑的 HDMI 输出 | HDMI IN | 采集被控电脑画面 |
-| 被控电脑的 USB | Target USB-C | 让被控电脑接收键鼠输入 |
+| 电脑端接口 | NanoKVM-USB 端口 | 作用 |
+| :--- | :--- | :--- |
+| 主控 Mac 的 USB | **Host USB-C** | 接收 1080p 60 Hz 视频/音频并发送键鼠指令 |
+| 被控电脑的 HDMI 输出 | **HDMI IN** | 采集被控电脑原生画面与 HDMI 音频 |
+| 被控电脑的 USB | **Target USB-C** | 向被控电脑注入硬件 HID 键鼠输入 |
 
-Mac 的显示器继续接在 Mac 上。需要在另一块显示器直接看同一路被控画面时，再连接 NanoKVM 的 HDMI 环出。[Sipeed 官方接线教程](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/quick_start.html)
+> Mac 原有显示器保持直连 Mac；如需在第二块屏幕实时观看同一路被控画面，可再接 NanoKVM 的 **HDMI OUT** 环出。参考 [Sipeed 官方接线教程](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/quick_start.html)。
 
-**2. 在 Mac 上安装。** [下载 v1.3.0 通用 DMG][dmg]，打开后将「NanoKVM 原生窗口」拖入「应用程序」。当前安装包采用本地临时签名，尚未经过 Apple 公证。如果 macOS 提示无法验证开发者，请先确认下载来源。[版本说明与校验值](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.3.0) · [Apple 首次打开说明](https://support.apple.com/zh-cn/102445)
+### 2. 安装应用
 
-**3. 打开画面并接通键鼠。** 首次启动时允许摄像头权限，macOS 会把 USB 采集卡识别为摄像头。看到被控桌面后，从 Mac 菜单栏的「控制」选中 NanoKVM 对应的串口，再在窗口内点击或打字。应用会记住这个选择。如果串口被官方浏览器版占用，先关闭对应的控制页。
+- **直接安装（稳定版）**：[下载 v1.3.0 通用 DMG][dmg]，将「NanoKVM 原生窗口」拖入「应用程序」目录（[版本说明与 SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.3.0)）。
+- **体验 v1.4.0 最新特性**：按下方[在 Mac 上构建与运行](#在-mac-上构建与运行)一条命令即可完成测试与本地构建。
 
-## 在 Mac 显示器上移动和缩放窗口
+> [!TIP]
+> 当前安装包采用本地临时签名（未经 Apple 公证）。首次打开如遇安全拦截，请确认来源后按 [Apple 首次打开说明](https://support.apple.com/zh-cn/102445) 放行。
 
-| 想做什么 | 怎么操作 |
-| --- | --- |
-| 操作被控电脑 | 窗口激活后，在画面内点击、打字或滚动，画面内的双击也会传给被控端 |
-| 移动整个窗口 | 按住 **Option** 拖动画面 |
-| 等比放大或缩小 | 拖动任意边缘或角（接近 100% 时自动磁吸到 1:1 原生像素，按住 Shift 可自由微调） |
-| 局部放大与平移 | 鼠标悬停目标处，用 **Option + 滚轮** 调节 **1×–4×** 放大倍率；放大时 **Option + 右键拖动** 平移画面 |
-| 就近呼出快捷操控 | 按住 **Option** 显现顶部悬浮快捷条，或 **Option + 右键单击** 弹出完整控制菜单 |
-| 恢复原生像素大小 | 双击窗口边缘或角。桌面空间不足时会等比缩小 |
-| 关闭窗口或退出应用 | **Command + W**（Mac 顺手键位下改为关闭远端标签页）或 **Command + Q** |
+### 3. 首次授权与接通键鼠
 
-「控制」菜单分别显示画面与键鼠的状态。画面在线但键鼠离线时，窗口也会提示，可直接点「重连键鼠」。如果断线时正在输入，请先核对被控端已收到的内容，再从缺失处继续。
+1. 首次启动时允许**摄像头权限**（macOS 将 USB 视频采集卡识别为摄像头）。
+2. 画面出现后，在顶部菜单栏 **控制 → 键鼠串口** 中选择 NanoKVM 对应串口（后续自动记忆）。
+3. 若串口被官方浏览器版占用，请先关闭对应浏览器标签页，再点击窗口内的「重连键鼠」。
 
-窗口有焦点时，**Command** 对应 Windows 键，**Option** 对应 Alt。打开 Mac 上的菜单、弹窗或切走窗口会释放按键并暂停转发。Windows 中按键的字符由被控机当前的键盘布局和输入法决定，输入英文公式时可先切到 Windows 的英文布局。
+---
 
-按 **Control + V** 使用 Windows 自己的剪贴板。按 **Command + V** 可将 Mac 剪贴板文字通过中转 U 盘传送。确认后，应用把中文、全角标点、换行及空格原样写入 UTF-8 文本。等 U 盘安全推出，把拨键切到 **T**，在 Windows 打开文本并复制到目标软件。要把多行文字放在 Excel 的同一个单元格里，先按 **F2** 进入编辑，再按 **Control + V**。
+## 操控与快捷键速查
 
-## 源码预览版的新功能
+### 窗口、缩放与局部放大
 
-**断线重连。** 拔插设备或将 Mac 从睡眠中唤醒后，v1.4.0 会尝试自动恢复画面和键鼠。也可以在「控制」菜单里分别选择视频设备和键鼠串口，单独点「重连画面」或「重连键鼠」。切换串口或退出应用前，PixelWindow 会先尝试通知被控机松开所有按键和鼠标按钮。
+| 目标操作 | 手势 / 快捷键 |
+| :--- | :--- |
+| **操作被控电脑** | 激活窗口后直接点击、打字、双击或滚动（未激活时首次点击仅激活，防误触） |
+| **移动无边框窗口** | 按住 <kbd>Option</kbd> + 鼠标左键拖动任意画面区域 |
+| **等比缩放与 1:1 磁吸** | 拖动窗口任意边或角（接近 `100%` 自动磁吸至 1:1 原生像素；按住 <kbd>Shift</kbd> 自由微调） |
+| **局部放大（1×–4×）** | 悬停目标位置，使用 <kbd>Option</kbd> + 滚轮缩放；放大时 <kbd>Option</kbd> + 右键拖动平移 |
+| **唤出悬浮快捷条 / 控制菜单** | 按住 <kbd>Option</kbd> 显示顶部悬浮条；<kbd>Option</kbd> + 右键单击就近弹出完整菜单 |
+| **恢复 1:1 原生像素大小** | 双击窗口边缘或四角（屏幕空间不足时自动等比适配） |
+| **关闭窗口 / 退出应用** | <kbd>⌘</kbd> + <kbd>W</kbd>（Mac 顺手模式下转为关闭远端标签页） / <kbd>⌘</kbd> + <kbd>Q</kbd> |
 
-**从 Finder 切回窗口。** 窗口未激活时，第一次点击只激活窗口，避免误点 Windows 里的按钮。左上角的小提示会显示转发状态，暂停时会说明原因，给底部的任务栏留出空间。
+### 键盘映射与常用快捷功能
 
-**把窗口放在顺手的位置。** 我把 Windows 放在 Finder 旁边时，可以选「锁定窗口尺寸」，把边缘和四角也留给被控机。应用会记住缩放比例，想按原生像素显示时，选「恢复原生大小 (1:1)」。还可以按需打开「窗口置顶」、「在所有桌面显示」和「允许后台转发」（供不抢占前台焦点的后台投递场景使用；日常手动操作建议保持关闭，以便点击即激活窗口并实时跟随鼠标移动）。
+| 模式 / 入口 | 说明 |
+| :--- | :--- |
+| **标准映射（默认）** | <kbd>Command</kbd> → `Win`，<kbd>Control</kbd> → `Ctrl`，<kbd>Option</kbd> → `Alt` |
+| **Mac 办公顺手模式** | `⌘C / X / A / S / Z / W` 等高频编辑与关标签快捷键自动转为 Windows `Ctrl`，同时保留 `⌘D / E` 等桌面快捷键 |
+| **交换 Command 与 Control** | 适合习惯 Windows 键盘物理位置的用户，亦支持按需让 `⌘V` 直接发送 `Ctrl+V` |
+| **剪贴板与中转传文** | <kbd>Control</kbd> + <kbd>V</kbd> 使用 Windows 本机剪贴板；<kbd>⌘</kbd> + <kbd>V</kbd> 呼出智能传输面板（中转 U 盘或逐字键入） |
+| **一键特殊组合键** | 菜单内置 `Ctrl+Alt+Del`、`Win+L`、`Alt+Tab`、`Print Screen`、`Ctrl+Shift+Esc`、`Win+Tab`、`Win+D`、`Win+E`、`Win+V`、`Win+Shift+S`、`Alt+F4`、`Ctrl+Alt+Tab` |
 
-**发送特殊组合键。** 在「控制 → 发送特殊组合键」里可以直接选 `Ctrl+Alt+Del`、`Win+L`、`Alt+Tab`、`Print Screen`、`Ctrl+Shift+Esc`、`Win+Tab`，以及 `Win+D`、`Win+E`、`Win+V`、`Win+Shift+S`、`Alt+F4`、`Ctrl+Alt+Tab`。
-
-**更顺手的 Mac 键位映射。** 除默认标准映射（Command → Win，Control → Ctrl）外，还可在「控制 → 键盘映射」切换 **Mac 办公顺手模式**（`⌘C/X/A/S/Z/W` 等常用编辑和标签页快捷键自动映射为 Windows `Ctrl`，避免误按 `⌘W` 关闭 KVM 窗口，同时保留 `⌘D/E` 等 Windows 桌面快捷键）或 **交换 Command 与 Control**，也支持按需让 `⌘V` 直接发送 Windows `Ctrl+V`。
-
-**双向截图、离线 OCR 与画面冻结（Windows → Mac）。** 基于 macOS 原生 Vision 离线识字与原始采集帧：可直接框选或整屏 **OCR 识字并复制到 Mac 剪贴板**（支持中英文，全程本地不联网），也可一键复制或保存 **1:1 原始分辨率 PNG 截图**，或一键 **冻结当前画面** 方便核对滚动日志与报错。
-
-**从 Mac 传文字与密码。** 提供独立的「发送普通文本到 Windows…」与「发送密码（掩码直输）…」入口：密码入口默认不读剪贴板、使用掩码框且禁止导出到 U 盘；普通文本支持预览编辑、显式确认多行 Enter/Tab 逐字键入，也可一键走中转 U 盘 UTF-8 传输（可选旧版 Windows CRLF + UTF-8 BOM 兼容）。向 U 盘复制时会按字节显示进度，途中可以取消。
-
-**零打扰悬浮快捷条、菜单栏图标与桌面工作台。** 正常操作时保持 100% 无边框纯净画面；按住 **Option** 立即显现顶部毛玻璃快捷胶囊（实时显示分辨率、刷新率、`CAPS`/`NUM` 硬件指示灯及高频操作按钮，窄窗自动折叠，也可选择固定显示），支持 **Option + 右键** 就近弹出控制菜单，并提供 macOS 顶部菜单栏常驻图标、**仅查看模式（防误触）**、**沉浸全屏**、尺寸预设（50%–150%/适配屏幕）、一键桌面贴靠（半屏/四角/居中）、焦点状态细边框和可选 **HDMI USB 音频监听**（独立音频会话、严格设备绑定防误切其他麦克风，默认关闭，支持仅在窗口活跃时播放/切走静音）。
+---
 
 ## 从 Mac 传文件到被控端
 
-![左侧是 Mac 的 Finder，右侧是被控端的 VS Code 窗口，编辑器中可见 Transformer 的自注意力代码。](Assets/ModelSourcePreview.png)
+<p align="center">
+  <img src="Assets/ModelSourcePreview.png" width="100%" alt="左侧是 Mac 的 Finder，右侧是被控端的 VS Code 窗口，拖动文件直接通过中转 U 盘传输" />
+  <br />
+  <sub><em>左：主控 Mac Finder &nbsp;|&nbsp; 右：NanoKVM PixelWindow 内的被控端 VS Code 窗口。</em></sub>
+</p>
 
-1. 将两台电脑都能读写的 U 盘（例如 exFAT）接到 NanoKVM 的 USB-A 口，把拨键切到 **H**，等 U 盘出现在 Finder。
-2. 从 Finder 把文件或文件夹拖入采集窗口。首次传输时按卷名选定中转盘，以后可通过「控制 → 选择中转 U 盘」更换。每一批文件都会放入 U 盘根目录下的独立文件夹。
-3. 看到 **「U 盘已安全推出」** 后，把拨键切到 **T**，在 Windows 打开这批文件。下一批传输前，先在 Windows 安全弹出 U 盘，再拨回 **H**。
+1. 将 exFAT 等双系统可读写的 U 盘插到 NanoKVM 的 **USB-A** 口，物理拨键切至 **H**，等待 U 盘出现在 Mac Finder。
+2. 直接从 Finder 把文件或文件夹**拖入 PixelWindow 画面**（首次会按卷名绑定中转盘，之后可在「控制 → 选择中转 U 盘」更换）；每批文件会自动写入独立目录并按字节显示进度（途中随时可取消）。
+3. 看到 **「U 盘已安全推出」** 提示后，把拨键切至 **T**，即可在 Windows 打开文件；下次传输前先在 Windows 安全弹出，再拨回 **H**。
 
-如果复制完成但推出失败，关闭占用 U 盘的程序，在 Finder 中手动推出后再切换。
+> [!TIP]
+> 传输多行文本到 Windows Excel 单个单元格时，可先在单元格内按 <kbd>F2</kbd> 进入编辑态，再按 <kbd>Control</kbd> + <kbd>V</kbd> 粘贴。如推出失败，请关闭占用该盘的程序并在 Finder 手动推出后再切换拨键。
 
-图中展示的模型源码来自 [PyTorch Transformer 的自注意力实现](https://github.com/pytorch/pytorch/blob/6c3ba919b09a804c59ea37bcc826150c054840e0/torch/nn/modules/transformer.py#L960-L977)、[DeepSeek-V3](https://github.com/huggingface/transformers/blob/3d2d3b3f7bed13f858da128cd932a2f8d36e1490/src/transformers/models/deepseek_v3/modeling_deepseek_v3.py) 和 [Qwen3](https://github.com/huggingface/transformers/blob/3d2d3b3f7bed13f858da128cd932a2f8d36e1490/src/transformers/models/qwen3/modeling_qwen3.py)。
+<sub>演示图源码参考：<a href="https://github.com/pytorch/pytorch/blob/6c3ba919b09a804c59ea37bcc826150c054840e0/torch/nn/modules/transformer.py#L960-L977">PyTorch Transformer</a> · <a href="https://github.com/huggingface/transformers/blob/3d2d3b3f7bed13f858da128cd932a2f8d36e1490/src/transformers/models/deepseek_v3/modeling_deepseek_v3.py">DeepSeek-V3</a> · <a href="https://github.com/huggingface/transformers/blob/3d2d3b3f7bed13f858da128cd932a2f8d36e1490/src/transformers/models/qwen3/modeling_qwen3.py">Qwen3</a></sub>
 
-## 兼容范围与画质
+---
 
-**为什么做原生像素窗口？** 我的 Windows 笔记本输出 1080p，Mac 接的是 4K 显示器。把画面铺满屏幕，小字也跟着放大。我想在 Mac 桌面上留一块区域给 Windows，既能读代码，旁边也能放自己的应用。在我的 2× 显示缩放设置下，窗口占 **960 × 540 个 macOS 坐标点**，正好显示 **1920 × 1080 个采集像素**。
+## 在 Mac 上构建与运行
 
-**文字发糊时先看哪里？** 在 Windows 的「设置 → 系统 → 屏幕 → 高级显示」中选中 NanoKVM 对应的外接屏。我这台电脑原先把 1920 × 1200 的桌面输出为 1920 × 1080 的 HDMI 信号。把桌面和活动信号都调到 **1920 × 1080**，并选择 **60 Hz** 输出后，小字清楚了。实际采集帧率还取决于 USB 连接和主控设备。[Sipeed 画质排查说明](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/faq.html)
-
-**实测硬件。** 我用 Intel Mac、4K 显示器、Windows 笔记本和 NanoKVM-USB 标准版验证了 1080p 60 Hz（`YUVS`）无损采集、CH340 串口低延迟键鼠转发、HDMI 音频监听、离线 Vision OCR、边角缩放和双击复原。当前识别的视频设备是 `USB3 Video`（USB ID `345f:2131`），音频设备为 `USB3 Digital Audio`（`345F:2131`），串口为 CH340（`1a86:7523`）。其他硬件版本的标识可能不同。
-
-## 在 Mac 上构建和运行
-
-工程使用 Swift、AppKit、AVFoundation、CoreAudio、Vision 和 IOKit（零第三方依赖）。部署目标为 macOS 14 或更新版本，编译需要包含 macOS 15 或更新 SDK 的 Xcode 工具链。在这份预览版源码的根目录打开终端，先跑测试，再为当前 Mac 构建并打开应用。
+全项目使用纯 **Swift** 与苹果系统原生框架（`AppKit` / `AVFoundation` / `CoreAudio` / `Vision` / `IOKit`），**零第三方依赖**。部署目标为 **macOS 14+**，编译需要带 **macOS 15+ SDK** 的 Xcode 工具链。
 
 ```sh
-./test.sh &&
-  ./build.sh "$PWD/.build/NanoKVM 原生窗口.app" &&
+# 1. 运行全量检查（9 组单元测试 + 23 项集成场景），构建当前架构应用并启动
+./test.sh && \
+  ./build.sh "$PWD/.build/NanoKVM 原生窗口.app" && \
   open "$PWD/.build/NanoKVM 原生窗口.app"
 ```
 
-`./test.sh` 会检查脚本和应用源码，运行单元测试和集成测试。用 `./test.sh --with-build` 还会在临时目录里构建一次并验证签名，结束后自动清理。
-
-要让同一个应用能在 Intel 和 Apple 芯片的 Mac 上运行，可以构建通用版。
-
 ```sh
+# 2. 构建 Intel + Apple Silicon 通用版（若需覆盖已有同名应用可追加 --force）
 ./build.sh --universal "$PWD/.build/NanoKVM 通用版.app"
+
+# 3. 附带临时目录端到端构建与签名验证
+./test.sh --with-build
 ```
 
-脚本会先在输出目录里组装新应用，完成本地签名并验证通过后再移到指定路径。已有同名应用时会停止。确认要替换时，加上 `--force`，例如 `./build.sh --force "$PWD/.build/NanoKVM 原生窗口.app"`。
+<details>
+<summary><strong>查看工程架构与自动化测试覆盖</strong></summary>
 
-## 项目与硬件
+```text
+NanoKVM-PixelWindow/
+├── Sources/
+│   ├── Core/               # 纯 Swift 无副作用核心状态机（可完全离线单测）
+│   │   ├── AudioPolicy.swift       # 严格 VID/PID 设备匹配与静音策略
+│   │   ├── BatchPolicy.swift       # U 盘批次传输与安全替换裁决
+│   │   ├── CapturePolicy.swift     # 60 Hz YUVS 格式评分与设备绑定
+│   │   ├── Geometry.swift          # 1:1 原生像素、磁吸缩放、贴靠与坐标映射
+│   │   ├── InputState.swift        # CH9329 按键状态机、顺手映射与断线释键
+│   │   ├── ScreenSession.swift     # 冻结/框选/OCR 会话代次与失效管理
+│   │   ├── SerialCodec.swift       # CH9329 HID 协议帧编解码
+│   │   ├── SerialMachine.swift     # 串口重连与退避状态机
+│   │   └── TextTyper.swift         # 文本键入过滤、密码掩码隔离与 UTF-8 规则
+│   ├── Mac/                # macOS 原生系统桥接与无边框界面
+│   │   ├── AudioMonitor.swift      # CoreAudio 独立监听会话
+│   │   ├── Capture.swift           # AVFoundation 60 Hz 采集与原始帧解码
+│   │   ├── Controller.swift        # 窗口/菜单/状态协调与生命周期管理
+│   │   ├── OverlayUI.swift         # Option 毛玻璃悬浮快捷条、HUD 与输入面板
+│   │   ├── PixelView.swift         # 零边框画布、局部缩放平移与指针路由
+│   │   ├── ScreenTools.swift       # Vision 本地离线 OCR 与 PNG 原始截图
+│   │   ├── SerialPort.swift        # IOKit 串口枚举与非阻塞读写
+│   │   └── USBTransfer.swift       # 中转盘写入、字节进度与安全推出
+│   └── App/main.swift
+└── Tests/
+    ├── Unit/               # 9 组单元测试（输入、几何、传输、帧校验、面板、音频等）
+    └── Integration/        # 23 项 AppKit + 虚拟 PTY + 模拟音频生命周期集成测试
+```
 
-PixelWindow 作者为 [LiuJH12138](https://github.com/LiuJH12138)。NanoKVM-USB 硬件及官方软件由 Sipeed 提供，也可以按官方教程在本机运行浏览器版。[产品介绍](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/introduction.html) · [NanoKVM-USB 仓库](https://github.com/sipeed/NanoKVM-USB) · [浏览器版部署教程](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/deployment.html)
+所有检查均在 `-swift-version 5 -warnings-as-errors` 下运行，构建脚本会先在临时暂存目录组装并完成签名校验，再原子替换到目标路径。
+
+</details>
+
+---
+
+## 画质与兼容排查
+
+<details>
+<summary><strong>为什么做 1:1 原生像素窗口？</strong></summary>
+
+当被控机输出 `1920 × 1080`、主控 Mac 连接 4K 显示器（2× Retina 缩放）时，强行铺满屏幕会让小字发虚。PixelWindow 在 2× 缩放下以 `960 × 540` macOS 坐标点精准承载 `1920 × 1080` 物理采集像素，画面锐利度与原生窗口一致，旁边还能从容摆放 Finder、浏览器和终端。
+
+</details>
+
+<details>
+<summary><strong>画面小字发糊，或感觉鼠标不跟手怎么办？</strong></summary>
+
+1. **核对 Windows 活动信号分辨率与刷新率**：在 Windows「设置 → 系统 → 屏幕 → 高级显示」选中 NanoKVM 外接显示器，将桌面模式与活动信号模式都设为 **1920 × 1080 @ 60 Hz**（避免 1920×1200 缩放到 1080p）。另见 [Sipeed 画质排查说明](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/faq.html)。
+2. **确认已关闭「允许后台转发」**：在顶部「控制」菜单中，日常手动操作请保持**关闭「允许后台转发」**（该项仅用于不抢占前台焦点的自动化后台投递场景），以便点击即聚焦并实时跟手。
+3. **升级至 v1.4.0**：v1.4.0 已移除采集连接帧率节流，实测维持原生 `1920×1080 · 60 Hz · YUVS` 输出与 `~6.5 ms` CH9329 串口往返延迟。
+
+</details>
+
+<details>
+<summary><strong>实测硬件环境与 USB 设备标识</strong></summary>
+
+已在 Intel Mac + 4K 显示器 + Windows 笔记本 + Sipeed NanoKVM-USB 标准版上完成全链路真机实测（1080p 60 Hz `YUVS` 采集、CH340 低延迟键鼠、HDMI USB 音频监听、离线 Vision OCR、边角缩放与 1:1 复原）：
+
+| 子设备 | 实测名称 | USB ID |
+| :--- | :--- | :--- |
+| 视频采集 | `USB3 Video` | `345f:2131` |
+| HDMI 音频 | `USB3 Digital Audio` | `345F:2131` |
+| 键鼠串口 | `CH340` (`CH9329 HID`) | `1a86:7523` |
+
+> 其他硬件批次或固件版本的设备标识可能略有差异，应用支持在「控制」菜单中手动指定视频、音频与串口设备。
+
+</details>
+
+---
+
+## 致谢与相关链接
+
+- **作者**：[LiuJH12138](https://github.com/LiuJH12138)
+- **硬件与官方生态**：NanoKVM-USB 硬件及官方浏览器版软件由 **Sipeed** 提供 — [产品介绍](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/introduction.html) · [NanoKVM-USB 仓库](https://github.com/sipeed/NanoKVM-USB) · [官方浏览器版部署教程](https://wiki.sipeed.com/hardware/zh/kvm/NanoKVM_USB/deployment.html)
+
+<p align="center">
+  <sub>如果 NanoKVM PixelWindow 让你的双机桌面更顺手，欢迎点一颗 <strong>Star</strong> 支持！</sub>
+</p>
 
 [dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg

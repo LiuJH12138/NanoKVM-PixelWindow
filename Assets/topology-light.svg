@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="294" viewBox="0 0 960 294" role="img" aria-label="NanoKVM PixelWindow Hardware Topology">
+  <defs>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </linearGradient>
+    <linearGradient id="hubGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#EEF6FF"/>
+      <stop offset="100%" stop-color="#E6F0FF"/>
+    </linearGradient>
+    <filter id="softShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+  
+  <g transform="translate(12, 12)">
+    <rect width="266" height="228" rx="16" fill="url(#cardGrad)" stroke="#D0D7DE" stroke-width="1" filter="url(#softShadow)"/>
+    <text x="16" y="30" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1F2328">被控电脑</text>
+    <text x="16" y="49" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Windows / Linux / BIOS</text>
+    <g transform="translate(16, 59)">
+      <rect width="147" height="21" rx="10.5" fill="rgba(5,150,105,0.10)" stroke="rgba(5,150,105,0.28)" stroke-width="1"/>
+      <text x="73.5" y="14.2" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#059669">零远控软件 · 离线可用</text>
+    </g>
+    
+      <g transform="translate(14, 90)">
+        <rect width="238" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#0891B2"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">HDMI OUT</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">1080p 60 Hz 视频 + 音频</text>
+      </g>
+      <g transform="translate(14, 134)">
+        <rect width="238" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#2563EB"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">Target USB-C</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">硬件键鼠 HID 输入</text>
+      </g>
+      <g transform="translate(14, 178)">
+        <rect width="238" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#059669"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">USB-A (T)</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">中转 U 盘文件接收</text>
+      </g>
+  </g>
+  
+  <g transform="translate(354, 12)">
+    <rect width="252" height="228" rx="16" fill="url(#hubGrad)" stroke="#3B82F6" stroke-width="1.5" filter="url(#softShadow)"/>
+    <text x="16" y="30" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1F2328">NanoKVM-USB</text>
+    <text x="16" y="49" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Sipeed 硬件直连桥接</text>
+    <g transform="translate(16, 59)">
+      <rect width="125" height="21" rx="10.5" fill="rgba(37,99,235,0.10)" stroke="rgba(37,99,235,0.28)" stroke-width="1"/>
+      <text x="62.5" y="14.2" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#2563EB">物理线缆 · 零云端</text>
+    </g>
+    
+      <g transform="translate(14, 90)">
+        <rect width="224" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#0891B2"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">UVC Video &amp; Audio</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">345f:2131 · YUVS 无损</text>
+      </g>
+      <g transform="translate(14, 134)">
+        <rect width="224" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#2563EB"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">CH340 / CH9329</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">1a86:7523 · ~6.5 ms HID</text>
+      </g>
+      <g transform="translate(14, 178)">
+        <rect width="224" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#059669"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">USB 切换拨键</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">H (Mac) ⇄ T (被控机)</text>
+      </g>
+  </g>
+  
+  <g transform="translate(682, 12)">
+    <rect width="266" height="228" rx="16" fill="url(#cardGrad)" stroke="#D0D7DE" stroke-width="1" filter="url(#softShadow)"/>
+    <text x="16" y="30" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1F2328">主控 Mac</text>
+    <text x="16" y="49" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">NanoKVM PixelWindow</text>
+    <g transform="translate(16, 59)">
+      <rect width="175" height="21" rx="10.5" fill="rgba(8,145,178,0.10)" stroke="rgba(8,145,178,0.28)" stroke-width="1"/>
+      <text x="87.5" y="14.2" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0891B2">原生 Swift · 零第三方依赖</text>
+    </g>
+    
+      <g transform="translate(14, 90)">
+        <rect width="238" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#0891B2"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">AVFoundation + Vision</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">60 Hz 逐像素 · 离线 OCR</text>
+      </g>
+      <g transform="translate(14, 134)">
+        <rect width="238" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#2563EB"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">IOKit + AppKit</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">键鼠直通 · Option 快捷条</text>
+      </g>
+      <g transform="translate(14, 178)">
+        <rect width="238" height="36" rx="9" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1"/>
+        <circle cx="13" cy="18" r="3.5" fill="#059669"/>
+        <text x="24" y="15.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1F2328">CoreAudio + Finder</text>
+        <text x="24" y="29.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#57606A">音频监听 · 拖放传文件</text>
+      </g>
+  </g>
+  <line x1="284" y1="120" x2="348" y2="120" stroke="#0891B2" stroke-width="2"/>
+  <polygon points="353,120 345,115.5 345,124.5" fill="#0891B2"/>
+  <text x="316.0" y="113" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#0891B2">HDMI</text>
+  <line x1="284" y1="164" x2="348" y2="164" stroke="#2563EB" stroke-width="2"/>
+  <polygon points="279,164 287,159.5 287,168.5" fill="#2563EB"/>
+  <text x="316.0" y="157" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#2563EB">HID</text>
+  <line x1="284" y1="208" x2="348" y2="208" stroke="#059669" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="279,208 287,203.5 287,212.5" fill="#059669"/>
+  <text x="316.0" y="201" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#059669">USB-T</text>
+  <line x1="612" y1="120" x2="676" y2="120" stroke="#0891B2" stroke-width="2"/>
+  <polygon points="681,120 673,115.5 673,124.5" fill="#0891B2"/>
+  <text x="644.0" y="113" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#0891B2">UVC+Audio</text>
+  <line x1="612" y1="164" x2="676" y2="164" stroke="#2563EB" stroke-width="2"/>
+  <polygon points="607,164 615,159.5 615,168.5" fill="#2563EB"/>
+  <text x="644.0" y="157" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#2563EB">Serial</text>
+  <line x1="612" y1="208" x2="676" y2="208" stroke="#059669" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="681,208 673,203.5 673,212.5" fill="#059669"/>
+  <polygon points="607,208 615,203.5 615,212.5" fill="#059669"/>
+  <text x="644.0" y="201" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#059669">USB-H</text>
+  <g transform="translate(12, 254)">
+    <rect width="936" height="30" rx="10" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
+    <text x="468" y="19.2" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#57606A">画面、键鼠、音频与文件全程经由本地物理线缆传输 — 无需公网、无需云账号、无需在被控机安装任何程序</text>
+  </g>
+</svg>
