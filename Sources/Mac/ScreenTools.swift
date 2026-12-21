@@ -1,0 +1,179 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+import Vision
+
+enum ScreenToolsError: LocalizedError {
+    case noFrame
+    case emptySelection
+    case encodeFailed
+    case noTextFound
+
+    var errorDescription: String? {
+        switch self {
+        case .noFrame: return "未能获取当前视频帧，请确认画面在线后重试。"
+        case .emptySelection: return "所选区域过小，未能裁剪画面。"
+        case .encodeFailed: return "无法编码 PNG 截图。"
+        case .noTextFound: return "所选画面中未识别到文字。"
+        }
+    }
+}
+
+enum ScreenTools {
+    private static let ocrQueue = DispatchQueue(label: "local.nanokvm.ocr", qos: .userInitiated)
+    private static let ioQueue = DispatchQueue(label: "local.nanokvm.screenshot.io", qos: .userInitiated)
+
+    enum CopyResult { case copied, changed, failed }
+
+    @MainActor
+    static func copyOCR(_ text: String, to board: NSPasteboard, ifUnchanged count: Int? = nil) -> CopyResult {
+        if let count, board.changeCount != count { return .changed }
+        board.clearContents()
+        return board.setString(text, forType: .string) ? .copied : .failed
+    }
+
+    /// Crop a CGImage using a normalized top-left rectangle [0, 1].
+    static func crop(_ image: CGImage, normalizedRect: CGRect) -> CGImage? {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        guard w > 0, h > 0 else { return nil }
+        let x = max(0, min(w - 1, (normalizedRect.minX * w).rounded(.down)))
+        let y = max(0, min(h - 1, (normalizedRect.minY * h).rounded(.down)))
+        let cw = max(1, min(w - x, (normalizedRect.width * w).rounded(.up)))
+        let ch = max(1, min(h - y, (normalizedRect.height * h).rounded(.up)))
+        return image.cropping(to: CGRect(x: x, y: y, width: cw, height: ch))
+    }
+
+    private static func encodeImageRepresentations(_ image: CGImage) -> (png: Data, tiff: Data?)? {
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        return (png, rep.tiffRepresentation)
+    }
+
+    @MainActor
+    @discardableResult
+    static func copyImageToPasteboard(_ image: CGImage) -> Bool {
+        guard let encoded = encodeImageRepresentations(image) else { return false }
+        return writeEncodedImageToPasteboard(encoded.png, tiff: encoded.tiff)
+    }
+
+    /// Encode PNG/TIFF off the main thread before writing to the system pasteboard.
+    static func copyImageToPasteboardAsync(_ image: CGImage,
+                                           shouldWrite: @escaping @MainActor () -> Bool = { true },
+                                           completion: @escaping @MainActor (Bool) -> Void) {
+        ioQueue.async {
+            let encoded = encodeImageRepresentations(image)
+            DispatchQueue.main.async {
+                guard shouldWrite() else { return }
+                guard let encoded else { completion(false); return }
+                completion(writeEncodedImageToPasteboard(encoded.png, tiff: encoded.tiff))
+            }
+        }
+    }
+
+    @MainActor
+    private static func writeEncodedImageToPasteboard(_ png: Data, tiff: Data?) -> Bool {
+        let board = NSPasteboard.general
+        board.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(png, forType: .png)
+        if let tiff { item.setData(tiff, forType: .tiff) }
+        return board.writeObjects([item])
+    }
+
+    static func savePNGAsync(_ image: CGImage, to directory: URL? = nil, date: Date = Date(),
+                             completion: @escaping @MainActor (Result<URL, Error>) -> Void) {
+        ioQueue.async {
+            let result = Result { try savePNG(image, to: directory, date: date) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    static func screenshotsDirectory() -> URL {
+        let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures", isDirectory: true)
+        return pictures.appendingPathComponent("NanoKVM 截图", isDirectory: true)
+    }
+
+    static func savePNG(_ image: CGImage, to directory: URL? = nil, date: Date = Date()) throws -> URL {
+        let targetDir = directory ?? screenshotsDirectory()
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let stem = "NanoKVM-\(formatter.string(from: date))"
+        var url = targetDir.appendingPathComponent("\(stem).png")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = targetDir.appendingPathComponent("\(stem)-\(suffix).png")
+            suffix += 1
+        }
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw ScreenToolsError.encodeFailed
+        }
+        try png.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// Sort Vision observations (bottom-left normalized boxes) in top-to-bottom, left-to-right reading order
+    /// and join observations that share the same visual line.
+    static func assembleOCRLines(_ items: [(text: String, box: CGRect)]) -> String {
+        let nonEmpty = items.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !nonEmpty.isEmpty else { return "" }
+        let sortedByY = nonEmpty.sorted { $0.box.midY > $1.box.midY }
+        var rows: [[(text: String, box: CGRect)]] = []
+        for item in sortedByY {
+            if let lastIndex = rows.indices.last,
+               let anchor = rows[lastIndex].first {
+                let tolerance = max(anchor.box.height, item.box.height) * 0.55
+                if abs(anchor.box.midY - item.box.midY) <= max(tolerance, 0.008) {
+                    rows[lastIndex].append(item)
+                    continue
+                }
+            }
+            rows.append([item])
+        }
+        return rows.map { row in
+            row.sorted { $0.box.minX < $1.box.minX }
+                .map(\.text)
+                .joined(separator: " ")
+        }.joined(separator: "\n")
+    }
+
+    static func recognizeText(in image: CGImage, normalizedCrop: CGRect? = nil,
+                              completion: @escaping @MainActor (Result<String, Error>) -> Void) {
+        let target: CGImage
+        if let normalizedCrop {
+            guard let cropped = crop(image, normalizedRect: normalizedCrop) else {
+                DispatchQueue.main.async { completion(.failure(ScreenToolsError.emptySelection)) }
+                return
+            }
+            target = cropped
+        } else {
+            target = image
+        }
+        ocrQueue.async {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.automaticallyDetectsLanguage = true
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+            let handler = VNImageRequestHandler(cgImage: target, options: [:])
+            do {
+                try handler.perform([request])
+                let observations = request.results ?? []
+                let items: [(String, CGRect)] = observations.compactMap { obs in
+                    guard let candidate = obs.topCandidates(1).first else { return nil }
+                    return (candidate.string, obs.boundingBox)
+                }
+                let text = assembleOCRLines(items)
+                DispatchQueue.main.async {
+                    if text.isEmpty { completion(.failure(ScreenToolsError.noTextFound)) }
+                    else { completion(.success(text)) }
+                }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+}

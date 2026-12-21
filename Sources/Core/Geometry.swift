@@ -155,6 +155,180 @@ func videoViewport(in bounds: CGRect, magnifiedAt anchor: CGPoint?, scale: CGFlo
                   y: clipped(y, bounds.maxY - h, bounds.minY), width: w, height: h)
 }
 
+/// Gently snap window zoom near 1.0 (1:1 native backing pixels) during interactive resize.
+func snapZoomToNative(_ zoom: CGFloat, tolerance: CGFloat = 0.03) -> CGFloat {
+    guard zoom.isFinite, tolerance.isFinite, tolerance >= 0 else { return zoom }
+    return abs(zoom - 1) <= tolerance ? 1 : zoom
+}
+
+enum WindowSnapPosition: CaseIterable {
+    case center, leftHalf, rightHalf, topLeft, topRight, bottomLeft, bottomRight
+}
+
+/// Place a window of the requested size (or aspect-fitted half-screen size) on the pixel grid.
+func snappedFrame(pixels: CGSize, currentWidth: CGFloat, position: WindowSnapPosition,
+                  area: NSRect, scale: CGFloat) -> NSRect {
+    let grid = PixelGrid(area: area, scale: scale)
+    let sourceWidth = pixels.width.isFinite && pixels.width > 0 ? pixels.width : 16
+    let sourceHeight = pixels.height.isFinite && pixels.height > 0 ? pixels.height : 9
+    let aspect = sourceWidth / sourceHeight
+    let minW = grid.minimumWidth(aspect: aspect)
+    let maxW = min(grid.bounds.width, grid.bounds.height * aspect)
+    let isHalf = position == .leftHalf || position == .rightHalf
+    let desiredW: CGFloat
+    if isHalf {
+        desiredW = min(grid.bounds.width / 2, grid.bounds.height * aspect)
+    } else {
+        let base = currentWidth.isFinite && currentWidth > 0 ? currentWidth * grid.scale : sourceWidth
+        desiredW = base
+    }
+    let width = clipped(desiredW, minW, maxW)
+    let height = width / aspect
+    let anchor: CGPoint
+    let fraction: CGPoint
+    switch position {
+    case .center:
+        anchor = CGPoint(x: grid.bounds.midX, y: grid.bounds.midY)
+        fraction = CGPoint(x: 0.5, y: 0.5)
+    case .leftHalf:
+        anchor = CGPoint(x: grid.bounds.minX, y: grid.bounds.midY)
+        fraction = CGPoint(x: 0, y: 0.5)
+    case .rightHalf:
+        anchor = CGPoint(x: grid.bounds.maxX, y: grid.bounds.midY)
+        fraction = CGPoint(x: 1, y: 0.5)
+    case .topLeft:
+        anchor = CGPoint(x: grid.bounds.minX, y: grid.bounds.maxY)
+        fraction = CGPoint(x: 0, y: 1)
+    case .topRight:
+        anchor = CGPoint(x: grid.bounds.maxX, y: grid.bounds.maxY)
+        fraction = CGPoint(x: 1, y: 1)
+    case .bottomLeft:
+        anchor = CGPoint(x: grid.bounds.minX, y: grid.bounds.minY)
+        fraction = CGPoint(x: 0, y: 0)
+    case .bottomRight:
+        anchor = CGPoint(x: grid.bounds.maxX, y: grid.bounds.minY)
+        fraction = CGPoint(x: 1, y: 0)
+    }
+    return grid.frame(width: width, height: height, anchor: anchor, fraction: fraction)
+}
+
+/// Pure magnification state supporting arbitrary zoom levels (1x..4x) and clamped panning.
+struct MagnificationState: Equatable {
+    static let levels: [CGFloat] = [1, 1.5, 2, 3, 4]
+    static let maxScale: CGFloat = 4
+    private(set) var scale: CGFloat = 1
+    private(set) var anchor: CGPoint?
+    private(set) var pan: CGPoint = .zero
+
+    var isActive: Bool { anchor != nil && scale > 1 }
+
+    mutating func reset() {
+        scale = 1
+        anchor = nil
+        pan = .zero
+    }
+
+    mutating func toggle(at normalizedPoint: CGPoint, defaultScale: CGFloat = 2) {
+        if isActive {
+            reset()
+        } else {
+            setScale(defaultScale, at: normalizedPoint)
+        }
+    }
+
+    mutating func setScale(_ newScale: CGFloat, at normalizedPoint: CGPoint) {
+        guard newScale.isFinite else { return }
+        let clamped = clipped(newScale, 1, Self.maxScale)
+        if clamped <= 1.01 {
+            reset()
+            return
+        }
+        if anchor == nil {
+            anchor = CGPoint(x: clipped(normalizedPoint.x, 0, 1), y: clipped(normalizedPoint.y, 0, 1))
+            pan = .zero
+        }
+        scale = clamped
+    }
+
+    mutating func step(delta: CGFloat, at normalizedPoint: CGPoint) {
+        guard delta.isFinite, delta != 0 else { return }
+        if delta > 0 {
+            let next = Self.levels.first(where: { $0 > scale + 0.05 }) ?? Self.maxScale
+            setScale(next, at: normalizedPoint)
+        } else {
+            let prev = Self.levels.last(where: { $0 < scale - 0.05 }) ?? 1
+            setScale(prev, at: normalizedPoint)
+        }
+    }
+
+    /// Zoom around the exact video pixel currently under `viewPoint`, preserving cursor lock even after panning.
+    mutating func zoom(to newScale: CGFloat, around viewPoint: CGPoint, in bounds: CGRect) {
+        guard newScale.isFinite, bounds.isFiniteRect, bounds.width > 0, bounds.height > 0,
+              viewPoint.x.isFinite, viewPoint.y.isFinite else { return }
+        let clamped = clipped(newScale, 1, Self.maxScale)
+        if clamped <= 1.01 {
+            reset()
+            return
+        }
+        let current = viewport(in: bounds)
+        guard current.width > 0, current.height > 0 else { return }
+        let u = clipped((viewPoint.x - current.minX) / current.width, 0, 1)
+        let v = clipped((viewPoint.y - current.minY) / current.height, 0, 1)
+        let newW = bounds.width * clamped
+        let newH = bounds.height * clamped
+        let desiredMinX = viewPoint.x - u * newW
+        let desiredMinY = viewPoint.y - v * newH
+        let centerAnchor = CGPoint(x: 0.5, y: 0.5)
+        let base = videoViewport(in: bounds, magnifiedAt: centerAnchor, scale: clamped, pan: .zero)
+        let rawPan = CGPoint(x: desiredMinX - base.minX, y: desiredMinY - base.minY)
+        let finalViewport = videoViewport(in: bounds, magnifiedAt: centerAnchor, scale: clamped, pan: rawPan)
+        anchor = centerAnchor
+        scale = clamped
+        pan = CGPoint(x: finalViewport.minX - base.minX, y: finalViewport.minY - base.minY)
+    }
+
+    mutating func step(delta: CGFloat, around viewPoint: CGPoint, in bounds: CGRect) {
+        guard delta.isFinite, delta != 0 else { return }
+        let target: CGFloat
+        if delta > 0 {
+            target = Self.levels.first(where: { $0 > scale + 0.05 }) ?? Self.maxScale
+        } else {
+            target = Self.levels.last(where: { $0 < scale - 0.05 }) ?? 1
+        }
+        zoom(to: target, around: viewPoint, in: bounds)
+    }
+
+    mutating func panBy(_ delta: CGPoint, in bounds: CGRect) {
+        guard isActive, let anchor, delta.x.isFinite, delta.y.isFinite,
+              bounds.isFiniteRect, bounds.width > 0, bounds.height > 0 else { return }
+        let raw = CGPoint(x: pan.x + delta.x, y: pan.y + delta.y)
+        let clampedViewport = videoViewport(in: bounds, magnifiedAt: anchor, scale: scale, pan: raw)
+        let unpanned = videoViewport(in: bounds, magnifiedAt: anchor, scale: scale, pan: .zero)
+        pan = CGPoint(x: clampedViewport.minX - unpanned.minX, y: clampedViewport.minY - unpanned.minY)
+    }
+
+    func viewport(in bounds: CGRect) -> CGRect {
+        videoViewport(in: bounds, magnifiedAt: anchor, scale: scale, pan: pan)
+    }
+}
+
+/// Convert a selection rectangle in view coordinates to a normalized top-left video crop rect [0, 1].
+func normalizedVideoRect(_ rect: CGRect, in viewport: CGRect, aspect: CGFloat) -> CGRect? {
+    guard rect.isFiniteRect, viewport.isFiniteRect, aspect.isFinite, aspect > 0 else { return nil }
+    let standardized = rect.standardized
+    guard standardized.width >= 2, standardized.height >= 2 else { return nil }
+    guard let topLeft = videoPosition(CGPoint(x: standardized.minX, y: standardized.maxY),
+                                      in: viewport, aspect: aspect, clampToBounds: true),
+          let bottomRight = videoPosition(CGPoint(x: standardized.maxX, y: standardized.minY),
+                                          in: viewport, aspect: aspect, clampToBounds: true) else { return nil }
+    let x = min(topLeft.x, bottomRight.x)
+    let y = min(topLeft.y, bottomRight.y)
+    let w = abs(bottomRight.x - topLeft.x)
+    let h = abs(bottomRight.y - topLeft.y)
+    guard w > 0.001, h > 0.001 else { return nil }
+    return CGRect(x: x, y: y, width: w, height: h)
+}
+
 private extension CGRect {
     var isFiniteRect: Bool { minX.isFinite && minY.isFinite && maxX.isFinite && maxY.isFinite }
 }

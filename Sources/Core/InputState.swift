@@ -1,7 +1,7 @@
 enum InputRoutingState: Equatable {
     case waitingForVideo, videoOffline(String), keyboardOffline(String), checkingKeyboard
     case waitingForTarget, sheetOpen, menuOpen, windowInactive, canvasUnfocused
-    case resizeMode, typingText, pairingUnconfirmed, forwarding
+    case resizeMode, typingText, pairingUnconfirmed, viewOnly, frozen, selectingRegion, forwarding
 
     var allowsForwarding: Bool { self == .forwarding }
 
@@ -19,6 +19,9 @@ enum InputRoutingState: Equatable {
         case .resizeMode: return "正在调整窗口，暂停转发"
         case .typingText: return "正在键入文本，暂停手动输入"
         case .pairingUnconfirmed: return "视频设备已变更，请从「控制」菜单重新确认键鼠串口"
+        case .viewOnly: return "仅查看模式，已锁定键鼠输入"
+        case .frozen: return "画面已冻结，暂停转发"
+        case .selectingRegion: return "框选画面识别文字中（Esc 取消）"
         case .forwarding: return "键鼠正在转发"
         }
     }
@@ -29,6 +32,28 @@ enum InputRoutingState: Equatable {
         case .videoOffline(let reason), .keyboardOffline(let reason):
             return reason.isEmpty ? statusSummary : reason
         default: return statusSummary
+        }
+    }
+}
+
+enum KeyboardMappingMode: String, CaseIterable {
+    case standard
+    case macFriendly
+    case swapCommandControl
+
+    var title: String {
+        switch self {
+        case .standard: return "标准映射（⌘ → Win，⌃ → Ctrl）"
+        case .macFriendly: return "Mac 办公顺手（⌘C/X/A/S/Z/W 等 → Ctrl）"
+        case .swapCommandControl: return "交换 ⌘ 与 ⌃（⌘ → Ctrl，⌃ → Win）"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .standard: return "标准键位"
+        case .macFriendly: return "Mac 顺手"
+        case .swapCommandControl: return "⌘↔⌃"
         }
     }
 }
@@ -47,7 +72,26 @@ struct HIDModifiers: OptionSet {
     static let rightOption = Self(rawValue: 0x40)
     static let rightCommand = Self(rawValue: 0x80)
     static let command: Self = [.leftCommand, .rightCommand]
+    static let control: Self = [.leftControl, .rightControl]
     static let option: Self = [.leftOption, .rightOption]
+
+    /// Swap Command and Control bits while preserving left/right handedness.
+    var swappingCommandAndControl: Self {
+        var result = subtracting([.command, .control])
+        if contains(.leftCommand) { result.insert(.leftControl) }
+        if contains(.rightCommand) { result.insert(.rightControl) }
+        if contains(.leftControl) { result.insert(.leftCommand) }
+        if contains(.rightControl) { result.insert(.rightCommand) }
+        return result
+    }
+
+    /// Map Command bits to Control bits while preserving left/right handedness.
+    var commandAsControl: Self {
+        var result = subtracting(.command)
+        if contains(.leftCommand) { result.insert(.leftControl) }
+        if contains(.rightCommand) { result.insert(.rightControl) }
+        return result
+    }
 
     /// Raw NSEvent flags. The low bits are the NX_DEVICE* masks from
     /// IOLLEvent.h. Quartz-generated events can supply just the generic bits.
@@ -71,6 +115,24 @@ enum KeyEquivalentDecision: Equatable {
 
 enum SpecialKeyCombo: CaseIterable {
     case ctrlAltDelete, winL, altTab, printScreen, ctrlShiftEsc, winTab
+    case winD, winE, winV, winShiftS, altF4, ctrlAltTab
+
+    var title: String {
+        switch self {
+        case .ctrlAltDelete: return "Ctrl + Alt + Del"
+        case .winL: return "Win + L（锁屏）"
+        case .altTab: return "Alt + Tab（切换窗口）"
+        case .printScreen: return "Print Screen"
+        case .ctrlShiftEsc: return "Ctrl + Shift + Esc（任务管理器）"
+        case .winTab: return "Win + Tab（任务视图）"
+        case .winD: return "Win + D（显示桌面）"
+        case .winE: return "Win + E（文件资源管理器）"
+        case .winV: return "Win + V（Windows 剪贴板历史）"
+        case .winShiftS: return "Win + Shift + S（Windows 截图）"
+        case .altF4: return "Alt + F4（关闭当前窗口）"
+        case .ctrlAltTab: return "Ctrl + Alt + Tab（固定窗口切换器）"
+        }
+    }
 
     var reports: [KeyboardReport] {
         let modifiers: HIDModifiers
@@ -82,6 +144,12 @@ enum SpecialKeyCombo: CaseIterable {
         case .printScreen: modifiers = []; usage = 0x46
         case .ctrlShiftEsc: modifiers = [.leftControl, .leftShift]; usage = 0x29
         case .winTab: modifiers = .leftCommand; usage = 0x2B
+        case .winD: modifiers = .leftCommand; usage = 0x07
+        case .winE: modifiers = .leftCommand; usage = 0x08
+        case .winV: modifiers = .leftCommand; usage = 0x19
+        case .winShiftS: modifiers = [.leftCommand, .leftShift]; usage = 0x16
+        case .altF4: modifiers = .leftOption; usage = 0x3D
+        case .ctrlAltTab: modifiers = [.leftControl, .leftOption]; usage = 0x2B
         }
         let pressed = KeyboardReport(modifiers: modifiers.rawValue, keys: [usage])
         if modifiers.isEmpty { return [pressed, KeyboardReport()] }
@@ -104,13 +172,49 @@ struct InputState {
         119:77,120:59,121:78,122:58,123:80,124:79,125:81,126:82
     ]
 
+    // Common Mac editing/browser shortcuts mapped to Windows Ctrl in .macFriendly mode.
+    // Excludes Win+D/E/Arrows so Windows desktop/explorer/tiling shortcuts still work.
+    static let macFriendlyCtrlUsages: Set<UInt8> = [
+        4,   // A
+        5,   // B
+        6,   // C
+        9,   // F
+        12,  // I
+        14,  // K
+        15,  // L
+        17,  // N
+        18,  // O
+        19,  // P
+        21,  // R
+        22,  // S
+        23,  // T
+        24,  // U
+        25,  // V
+        26,  // W
+        27,  // X
+        28,  // Y
+        29,  // Z
+        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, // 1..9, 0
+        42,  // Backspace
+        45, 46, // -, =
+        47, 48, // [, ]
+        56   // /
+    ]
+
+    var mappingMode: KeyboardMappingMode = .standard
+    var cmdVPastesRemote: Bool = false
+
     private(set) var keys: [UInt8] = []
     private(set) var physicalModifiers: HIDModifiers = []
     private var syntheticByKey: [UInt8: HIDModifiers] = [:]
     private var mouseModifiers: UInt8 = 0
-    private var pendingCommandMask: UInt8 = 0
+    // A modifier-only event cannot tell us whether the next shortcut needs Win or Ctrl.
+    // Keep the last wire role through key-up, then resolve each new chord independently.
+    private enum CommandRole { case pendingTap, pendingChord, windows, control }
+    private var commandRole: CommandRole = .pendingTap
     private var commandHeldKeys: Set<UInt8> = []
     private var sentModifiers: HIDModifiers = []
+    private var lastWireModifiers: HIDModifiers = []
     private var heldBeforeFocus: HIDModifiers = []
     private(set) var overflowCount = 0
     private(set) var duplicateKeyDownCount = 0
@@ -124,11 +228,14 @@ struct InputState {
 
     var isActivationGesture: Bool { activationButtons != 0 }
 
-    static func keyEquivalentDecision(keyCode: UInt16, modifiers: HIDModifiers) -> KeyEquivalentDecision {
+    static func keyEquivalentDecision(keyCode: UInt16, modifiers: HIDModifiers,
+                                      mode: KeyboardMappingMode = .standard,
+                                      cmdVPastesRemote: Bool = false) -> KeyEquivalentDecision {
         guard !modifiers.isDisjoint(with: .command), usages[keyCode] != nil else { return .passToAppKit }
         if modifiers.subtracting(.command).isEmpty {
-            if keyCode == 9 { return .macPaste }
-            if keyCode == 13 || keyCode == 12 { return .passToAppKit }
+            if keyCode == 9 { return cmdVPastesRemote ? .forwardToRemote : .macPaste }
+            if keyCode == 12 { return .passToAppKit }
+            if keyCode == 13 { return mode == .standard ? .passToAppKit : .forwardToRemote }
         }
         return .forwardToRemote
     }
@@ -138,35 +245,57 @@ struct InputState {
         physicalModifiers = []
         syntheticByKey.removeAll()
         mouseModifiers = 0
-        pendingCommandMask = 0
+        commandRole = .pendingTap
         commandHeldKeys.removeAll()
         sentModifiers = []
+        lastWireModifiers = []
         heldBeforeFocus = heldModifiers
         buttons = 0
         activationButtons = 0
         wheelFraction = 0
     }
 
-    private var currentReport: KeyboardReport {
-        KeyboardReport(modifiers: sentModifiers.rawValue, keys: keys)
+    private func role(for usage: UInt8, chord: HIDModifiers) -> CommandRole {
+        if cmdVPastesRemote && usage == 25 && chord.subtracting(.command).isEmpty { return .control }
+        if mappingMode == .macFriendly && chord.isDisjoint(with: .control) &&
+            Self.macFriendlyCtrlUsages.contains(usage) { return .control }
+        return .windows
     }
 
+    private func mapToWire(_ modifiers: HIDModifiers) -> HIDModifiers {
+        if mappingMode == .swapCommandControl { return modifiers.swappingCommandAndControl }
+        return commandRole == .control ? modifiers.commandAsControl : modifiers
+    }
+
+    private var currentReport: KeyboardReport {
+        KeyboardReport(modifiers: lastWireModifiers.rawValue, keys: keys)
+    }
+
+    private var deferringCommand: Bool { commandRole == .pendingTap || commandRole == .pendingChord }
+
     private var effectiveModifiers: HIDModifiers {
-        physicalModifiers.subtracting(HIDModifiers(rawValue: pendingCommandMask))
-            .union(syntheticModifiers).union(HIDModifiers(rawValue: mouseModifiers))
+        let physical = deferringCommand ? physicalModifiers.subtracting(.command) : physicalModifiers
+        return physical.union(syntheticModifiers).union(HIDModifiers(rawValue: mouseModifiers))
     }
 
     mutating func discardPendingCommand() {
-        guard pendingCommandMask != 0 else { return }
-        let local = HIDModifiers(rawValue: pendingCommandMask)
-        heldBeforeFocus.formUnion(local)
-        physicalModifiers.subtract(local)
-        pendingCommandMask = 0
+        guard deferringCommand else { return }
+        heldBeforeFocus.formUnion(physicalModifiers.intersection(.command))
+        physicalModifiers.subtract(.command)
+        commandRole = .pendingTap
+    }
+
+    private mutating func releaseCommandKeys() {
+        keys.removeAll { commandHeldKeys.contains($0) }
+        for key in commandHeldKeys { syntheticByKey[key] = nil }
+        commandHeldKeys.removeAll()
     }
 
     private mutating func syncModifiers(_ modifiers: HIDModifiers, keysChanged: Bool = false) -> [KeyboardReport] {
-        guard keysChanged || sentModifiers != modifiers else { return [] }
+        let wire = mapToWire(modifiers)
+        guard keysChanged || sentModifiers != modifiers || lastWireModifiers != wire else { return [] }
         sentModifiers = modifiers
+        lastWireModifiers = wire
         return [currentReport]
     }
 
@@ -174,25 +303,24 @@ struct InputState {
         heldBeforeFocus.formIntersection(modifiers)
         guard heldBeforeFocus.isEmpty else { return [] }
         let commands = modifiers.intersection(.command)
-        let releaseCommandKeys = commands.isEmpty && !commandHeldKeys.isEmpty
+        let releasedKeys = commands.isEmpty && !commandHeldKeys.isEmpty
         var reports: [KeyboardReport] = []
         if commands.isEmpty {
-            if pendingCommandMask != 0 && keys.isEmpty && buttons == 0 {
-                // Only a Command released without a key, click or local action is a Win tap.
-                reports += syncModifiers(HIDModifiers(rawValue: pendingCommandMask))
+            if commandRole == .pendingTap, !physicalModifiers.isDisjoint(with: .command), keys.isEmpty, buttons == 0 {
+                reports += syncModifiers(physicalModifiers.intersection(.command))
             }
-            // AppKit can swallow keyUp for a key equivalent. Do not drop unrelated held keys.
-            if releaseCommandKeys {
-                keys.removeAll { commandHeldKeys.contains($0) }
-                for key in commandHeldKeys { syntheticByKey[key] = nil }
-                commandHeldKeys.removeAll()
-            }
-            pendingCommandMask = 0
-        } else if modifiers == commands && buttons == 0 &&
-                  sentModifiers.isDisjoint(with: .command) && keyCode != 57 {
-            pendingCommandMask = commands.rawValue
-        } else {
-            pendingCommandMask = 0
+            if releasedKeys { releaseCommandKeys() }
+            commandRole = .pendingTap
+        } else if deferringCommand && (modifiers != commands || buttons != 0 || keyCode == 57) {
+            // Releasing Shift before Command must not leave a standalone Win tap.
+            let shiftOnly = modifiers.subtracting(commands).isSubset(of: [.leftShift, .rightShift])
+            let deferChord = mappingMode == .macFriendly || (mappingMode == .standard && shiftOnly)
+            commandRole = deferChord && buttons == 0 && keyCode != 57 ? .pendingChord : .windows
+        }
+        // Hardware flags become authoritative when a synthesized shortcut is
+        // followed by a real left/right Command handoff.
+        if !commands.isEmpty {
+            for key in commandHeldKeys { syntheticByKey[key]?.subtract(.command) }
         }
         physicalModifiers = modifiers
         let combined = effectiveModifiers
@@ -202,14 +330,15 @@ struct InputState {
                 return reports + syncModifiers(combined)
             }
             sentModifiers = combined
-            return reports + [KeyboardReport(modifiers: sentModifiers.rawValue, keys: keys + [57]), currentReport]
+            lastWireModifiers = mapToWire(combined)
+            return reports + [KeyboardReport(modifiers: lastWireModifiers.rawValue, keys: keys + [57]), currentReport]
         }
         // A lone Option may start a local window drag. Defer Alt until a
         // remote key or click needs it.
         if keys.isEmpty && combined.isSubset(of: .option) && sentModifiers.isDisjoint(with: .option) {
-            return reports + syncModifiers([], keysChanged: releaseCommandKeys)
+            return reports + syncModifiers([], keysChanged: releasedKeys)
         }
-        return reports + syncModifiers(combined, keysChanged: releaseCommandKeys)
+        return reports + syncModifiers(combined, keysChanged: releasedKeys)
     }
 
     mutating func keyDown(keyCode: UInt16, modifiers: HIDModifiers = [], isARepeat: Bool = false) -> [KeyboardReport] {
@@ -217,23 +346,37 @@ struct InputState {
         guard !isARepeat, heldBeforeFocus.isEmpty, let usage = Self.usages[keyCode] else { return [] }
         let chord = physicalModifiers.union(modifiers)
         if !chord.isDisjoint(with: .command),
-           Self.keyEquivalentDecision(keyCode: keyCode, modifiers: chord) != .forwardToRemote {
+           Self.keyEquivalentDecision(keyCode: keyCode, modifiers: chord,
+                                      mode: mappingMode, cmdVPastesRemote: cmdVPastesRemote) != .forwardToRemote {
             discardPendingCommand()
             return []
         }
+        let usesCommand = !chord.isDisjoint(with: .command)
+        let next = usesCommand ? role(for: usage, chord: chord) : .pendingTap
+        // Command owns one key equivalent at a time. If AppKit lost its keyUp,
+        // end that equivalent before sending a new one, even for Ctrl+C → Ctrl+Z.
+        // Preserve ordinary 6KRO and unrelated keys already held before Command.
+        var reports: [KeyboardReport] = []
+        if !commandHeldKeys.isEmpty {
+            releaseCommandKeys()
+            reports += syncModifiers(effectiveModifiers, keysChanged: true)
+            if !usesCommand { commandRole = .pendingTap }
+        }
         guard !keys.contains(usage) else {
             duplicateKeyDownCount += 1
-            return []
+            return reports
         }
         guard keys.count < 6 else {
             overflowCount += 1
-            return []
+            return reports
         }
-        pendingCommandMask = 0
         let temporary = modifiers.subtracting(physicalModifiers)
         if !temporary.isEmpty { syntheticByKey[usage] = temporary }
-        if !chord.isDisjoint(with: .command) { commandHeldKeys.insert(usage) }
-        var reports = syncModifiers(effectiveModifiers)
+        if usesCommand {
+            commandRole = next
+            commandHeldKeys.insert(usage)
+        }
+        reports += syncModifiers(effectiveModifiers)
         keys.append(usage)
         reports.append(currentReport)
         return reports
@@ -244,8 +387,10 @@ struct InputState {
         keys.remove(at: index)
         commandHeldKeys.remove(usage)
         syntheticByKey[usage] = nil
-        sentModifiers = effectiveModifiers
-        return [currentReport]
+        if effectiveModifiers.isDisjoint(with: .command) && physicalModifiers.isDisjoint(with: .command) {
+            commandRole = .pendingTap
+        }
+        return syncModifiers(effectiveModifiers, keysChanged: true)
     }
 
     /// Emit these reports before the corresponding mouse packet.
@@ -253,15 +398,20 @@ struct InputState {
                                              wheel: Bool = false) -> [KeyboardReport] {
         heldBeforeFocus.formIntersection(modifiers)
         guard heldBeforeFocus.isEmpty, !localOptionDrag else { return [] }
-        pendingCommandMask = 0
+        // A click starts its own shortcut. Never carry an editing Ctrl into Win+click.
+        let chord = physicalModifiers.union(modifiers)
+        let retire = !commandHeldKeys.isEmpty && (commandRole == .control || chord.isDisjoint(with: .command))
+        if retire { releaseCommandKeys() }
+        commandRole = chord.isDisjoint(with: .command) ? .pendingTap : .windows
         let extra = modifiers.subtracting(physicalModifiers)
         if buttons != 0 && !wheel { mouseModifiers |= extra.rawValue }
-        return syncModifiers(effectiveModifiers.union(extra))
+        return syncModifiers(effectiveModifiers.union(extra), keysChanged: retire)
     }
 
     /// Queue the restoring keyboard report *after* mouse-up or the final wheel packet.
     mutating func finishMouseModifiers() -> [KeyboardReport] {
-        syncModifiers(effectiveModifiers)
+        if effectiveModifiers.isDisjoint(with: .command) { commandRole = .pendingTap }
+        return syncModifiers(effectiveModifiers)
     }
 
     /// Button values are HID bit masks. The app can gain focus during the down

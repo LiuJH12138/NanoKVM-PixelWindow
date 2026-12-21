@@ -710,8 +710,9 @@ final class USBTransfer {
     private var closeWhenFinished = false
     private var unmountObserver: NSObjectProtocol?
     private let notifications = NSWorkspace.shared.notificationCenter
+    var canStartTransfer: () -> Bool = { true }
     var busy: Bool { cancellation != nil || !closeRequests.isEmpty }
-    var canDrop: Bool { !busy && window.attachedSheet == nil }
+    var canDrop: Bool { !busy && window.attachedSheet == nil && canStartTransfer() }
 
     init(window: NSWindow) {
         self.window = window
@@ -764,10 +765,14 @@ final class USBTransfer {
             let mode: ClipboardLineEndingMode = compatible.state == .on ? .legacyWindowsCRLFWithBOM : .exactUTF8
             // The confirmation sheet is still attached within AppKit's completion handler.
             DispatchQueue.main.async {
-                guard self.canDrop else { return }
-                self.enumerate { [.clipboard(filename: "剪贴板.txt", data: ClipboardPayload.encode(text, mode: mode))] }
+                self.sendClipboardText(text, mode: mode)
             }
         }
+    }
+
+    func sendClipboardText(_ text: String, mode: ClipboardLineEndingMode) {
+        guard canDrop, !text.isEmpty else { return }
+        enumerate { [.clipboard(filename: "剪贴板.txt", data: ClipboardPayload.encode(text, mode: mode))] }
     }
 
     @discardableResult
@@ -783,6 +788,7 @@ final class USBTransfer {
     }
 
     private func enumerate(_ makeSources: @escaping () -> [BatchSource]) {
+        guard canDrop else { return }
         let token = TransferCancellation()
         cancellation = token
         worker.async {

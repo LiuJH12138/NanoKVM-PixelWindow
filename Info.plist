@@ -5,12 +5,13 @@
 <key>CFBundleExecutable</key><string>NanoKVMPixelWindow</string>
 <key>CFBundleIdentifier</key><string>local.nanokvm.pixelwindow</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>CFBundleShortVersionString</key><string>1.4.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSCameraUsageDescription</key><string>显示 NanoKVM 的 USB HDMI 采集画面。</string>
+<key>NSMicrophoneUsageDescription</key><string>监听 NanoKVM 的 USB HDMI 采集音频（仅在你主动开启音频监听时使用）。</string>
 <key>NSRemovableVolumesUsageDescription</key><string>将从 Finder 拖入的文件或经你确认的剪贴板文本复制到你选定的 NanoKVM 中转 U 盘。</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

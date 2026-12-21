@@ -40,6 +40,10 @@ struct TypingLEDPolicy {
         lastLetter = index.map { bytes.distance(from: bytes.startIndex, to: $0) + 1 } ?? 0
     }
 
+    init(lastLetterPosition: Int) {
+        lastLetter = lastLetterPosition
+    }
+
     func blocked(by leds: KeyboardLEDs, progress: TextTypingProgress) -> Bool {
         let sent = progress.confirmedCount + (progress.uncertainInFlight ? 1 : 0)
         return leds.capsLock && sent < lastLetter
@@ -152,10 +156,11 @@ final class KVMSerial {
         }
     }
 
-    func startTypingASCII(_ text: String, onProgress: @escaping (TextTypingProgress) -> Void,
+    func startTypingASCII(_ text: String, allowMultiline: Bool = false,
+                          onProgress: @escaping (TextTypingProgress) -> Void,
                           onComplete: @escaping (TextTypingResult) -> Void) {
         driver.queue.async { [driver] in
-            driver.startTyping(text, onProgress: onProgress, onComplete: onComplete)
+            driver.startTyping(text, allowMultiline: allowMultiline, onProgress: onProgress, onComplete: onComplete)
         }
     }
 
@@ -566,29 +571,33 @@ private final class SerialDriver {
         apply(machine.resetInput(now: now))
     }
 
-    func startTyping(_ text: String, onProgress: @escaping (TextTypingProgress) -> Void,
+    func startTyping(_ text: String, allowMultiline: Bool = false,
+                     onProgress: @escaping (TextTypingProgress) -> Void,
                      onComplete: @escaping (TextTypingResult) -> Void) {
-        let progress = TextTypingProgress(confirmedCount: 0, totalCount: text.count, uncertainInFlight: false)
+        let fallbackProgress = TextTypingProgress(confirmedCount: 0, totalCount: text.count, uncertainInFlight: false)
         guard acceptsInput else {
             let reason = isTyping ? "已有文本正在键入。" : "键鼠尚未就绪。"
-            DispatchQueue.main.async { onComplete(.failed(progress, reason)) }
+            DispatchQueue.main.async { onComplete(.failed(fallbackProgress, reason)) }
             return
         }
+        let created: TextTyper
         do {
-            typer = try TextTyper(text)
+            created = try TextTyper(text, allowMultiline: allowMultiline)
         } catch {
             let message = error.localizedDescription
-            DispatchQueue.main.async { onComplete(.failed(progress, message)) }
+            DispatchQueue.main.async { onComplete(.failed(fallbackProgress, message)) }
             return
         }
+        typer = created
         progressHandler = onProgress
         completionHandler = onComplete
+        let progress = created.progress
         report(progress)
-        if text.isEmpty {
+        if progress.totalCount == 0 {
             completeText(.completed(progress))
             return
         }
-        typingLEDs = TypingLEDPolicy(text)
+        typingLEDs = TypingLEDPolicy(lastLetterPosition: created.lastLetterPosition)
         typingStage = .release
         if machine.snapshot.queuedFrames == 0 { pullText() }
     }

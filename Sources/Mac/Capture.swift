@@ -1,6 +1,8 @@
 import AppKit
 import AVFoundation
+import CoreImage
 import CoreMedia
+import ImageIO
 
 /// Publish on the capture queue before posting to the main queue. A live callback
 /// already running on main must not re-enable HID after capture has revoked it.
@@ -39,8 +41,10 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onSnapshot: ((CaptureSnapshot) -> Void)?
     var onSize: ((CGSize) -> Void)?
     var onLiveChanged: ((Bool) -> Void)?
+    var onMetrics: ((CaptureMetrics?) -> Void)?
     let liveSignal = CaptureLiveSignal()
     private var deliveredSize: CGSize?
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private static let bindingKey = "captureDeviceUniqueID"
     var selectedDeviceUniqueID: String? { UserDefaults.standard.string(forKey: Self.bindingKey) }
@@ -54,12 +58,18 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var observers: [NSObjectProtocol] = []
     private var pendingLive: DispatchWorkItem?
 
-    // Access these three fields only on sampleQueue. Never synchronously call back
+    // Access these fields only on sampleQueue. Never synchronously call back
     // into captureQueue from the delegate: teardown waits for sampleQueue to drain.
     private let sampleQueue = DispatchQueue(label: "local.nanokvm.frames")
     private weak var sampleOutput: AVCaptureOutput?
     private var sampleGeneration: UInt64 = 0
     private var sampleSize: CGSize?
+    private var frameRate = FrameRateTracker()
+    private var negotiatedFPS: Double = 0
+    private var lastMetricsPublish: UInt64 = 0
+    private var lastHeartbeatDispatch: UInt64 = 0
+    private var nextFrameRequestID: UInt64 = 1
+    private var pendingFrameRequests: [UInt64: (CGImage?) -> Void] = [:]
 
     override init() {
         super.init()
@@ -96,6 +106,23 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         captureQueue.async {
             guard self.health.state != .stopped else { return }
             self.beginAttempt()
+        }
+    }
+
+    /// Capture the next native full-resolution frame without retaining AVFoundation pixel buffers.
+    func captureCurrentFrame(timeoutSeconds: TimeInterval = 0.6, completion: @escaping (CGImage?) -> Void) {
+        sampleQueue.async {
+            guard self.sampleOutput != nil else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let id = self.nextFrameRequestID
+            self.nextFrameRequestID &+= 1
+            self.pendingFrameRequests[id] = completion
+            self.sampleQueue.asyncAfter(deadline: .now() + max(0.1, timeoutSeconds)) { [weak self] in
+                guard let self, let handler = self.pendingFrameRequests.removeValue(forKey: id) else { return }
+                DispatchQueue.main.async { handler(nil) }
+            }
         }
     }
 
@@ -174,13 +201,13 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 }
                 // macOS can renegotiate the active format at startRunning.
                 applyBestFormat(to: device)
-                var durations = [device.activeVideoMinFrameDuration.seconds, device.activeVideoMaxFrameDuration.seconds]
-                if let connection = output.connection(with: .video), connection.isVideoMinFrameDurationSupported {
-                    let duration = device.activeVideoMinFrameDuration
-                    connection.videoMinFrameDuration = duration.seconds.isFinite && duration.seconds > 0.2
-                        ? duration : CMTime(value: 1, timescale: 5)
-                    durations.append(connection.videoMinFrameDuration.seconds)
-                }
+                // Do not throttle AVCaptureConnection.videoMinFrameDuration on macOS:
+                // throttling the data output connection can force CoreMediaIO to renegotiate
+                // the hardware capture device itself down to 20 Hz, tripling visual latency.
+                // Instead, keep the device at full frame rate and software-throttle heartbeats in captureOutput.
+                let durations = [device.activeVideoMinFrameDuration.seconds, device.activeVideoMaxFrameDuration.seconds]
+                let deviceMinSeconds = device.activeVideoMinFrameDuration.seconds
+                let negotiated = (deviceMinSeconds.isFinite && deviceMinSeconds > 0) ? (1.0 / deviceMinSeconds) : 0
                 health.setExpectedFrameDuration(seconds: durations.filter { $0.isFinite && $0 > 0 }.max() ?? 0)
                 receive(.configured, generation: generation)
                 // Discard startup buffers negotiated before the final mode was applied.
@@ -188,6 +215,8 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                     sampleOutput = output
                     sampleGeneration = generation
                     sampleSize = nil
+                    negotiatedFPS = negotiated
+                    lastHeartbeatDispatch = 0
                 }
                 startWatchdog(generation)
             } catch {
@@ -280,7 +309,43 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             sampleOutput = nil
             sampleGeneration = 0
             sampleSize = nil
+            frameRate.reset()
+            negotiatedFPS = 0
+            lastMetricsPublish = 0
+            lastHeartbeatDispatch = 0
+            let pending = Array(pendingFrameRequests.values)
+            pendingFrameRequests.removeAll()
+            for handler in pending {
+                DispatchQueue.main.async { handler(nil) }
+            }
         }
+        DispatchQueue.main.async { [weak self] in self?.onMetrics?(nil) }
+    }
+
+    static func decodeFrame(_ sample: CMSampleBuffer, context: CIContext) -> CGImage? {
+        guard CMSampleBufferDataIsReady(sample) else { return nil }
+        if let buffer = CMSampleBufferGetImageBuffer(sample) {
+            let image = CIImage(cvImageBuffer: buffer)
+            return context.createCGImage(image, from: image.extent)
+        }
+        // Native MJPEG output can be split across non-contiguous CMBlockBuffer segments.
+        // Own the bytes independently of AVFoundation's buffer pool.
+        guard let buffer = CMSampleBufferGetDataBuffer(sample), CMSampleBufferGetNumSamples(sample) == 1 else { return nil }
+        let size = CMBlockBufferGetDataLength(buffer)
+        guard size > 0, size <= 64 * 1024 * 1024 else { return nil }
+        var data = Data(count: size)
+        let status = data.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(buffer, atOffset: 0, dataLength: size, destination: bytes.baseAddress!)
+        }
+        // ImageIO may return a complete-looking image even when the final JPEG
+        // marker was lost. Capture devices can pad frames after that marker.
+        guard status == noErr, data.starts(with: [0xff, 0xd8]),
+              data.range(of: Data([0xff, 0xd9]), options: .backwards) != nil,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        return image
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -289,13 +354,48 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let now = DispatchTime.now().uptimeNanoseconds
         let size = CMVideoFormatDescriptionGetPresentationDimensions(desc, usePixelAspectRatio: true, useCleanAperture: true)
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+        if !pendingFrameRequests.isEmpty {
+            let handlers = Array(pendingFrameRequests.values)
+            pendingFrameRequests.removeAll()
+            let image = Self.decodeFrame(sample, context: ciContext)
+            for handler in handlers {
+                DispatchQueue.main.async { handler(image) }
+            }
+        }
+        let fps = frameRate.record(at: now)
+        if lastMetricsPublish == 0 || (now > lastMetricsPublish && now - lastMetricsPublish >= 1_000_000_000) {
+            lastMetricsPublish = now
+            let code = CMFormatDescriptionGetMediaSubType(desc)
+            let fourCC = withUnsafeBytes(of: code.bigEndian) { String(decoding: $0, as: UTF8.self) }
+            let metrics = CaptureMetrics(width: Int(size.width.rounded()), height: Int(size.height.rounded()),
+                                         fps: fps, negotiatedFPS: negotiatedFPS,
+                                         fourCC: fourCC.trimmingCharacters(in: .whitespaces))
+            DispatchQueue.main.async { [weak self] in self?.onMetrics?(metrics) }
+        }
         let event: CaptureHealthMachine.Event
-        if sampleSize == nil { event = .firstFrame(size) }
-        else if sampleSize != size { event = .formatChanged(size) }
-        else { event = .frameHeartbeat }
+        let shouldDispatchHeartbeat: Bool
+        if sampleSize == nil {
+            event = .firstFrame(size)
+            lastHeartbeatDispatch = now
+            shouldDispatchHeartbeat = true
+        } else if sampleSize != size {
+            event = .formatChanged(size)
+            lastHeartbeatDispatch = now
+            shouldDispatchHeartbeat = true
+        } else {
+            event = .frameHeartbeat
+            if now >= lastHeartbeatDispatch && now - lastHeartbeatDispatch >= 200_000_000 {
+                lastHeartbeatDispatch = now
+                shouldDispatchHeartbeat = true
+            } else {
+                shouldDispatchHeartbeat = false
+            }
+        }
         sampleSize = size
-        let generation = sampleGeneration
-        captureQueue.async { [weak self] in self?.receive(event, generation: generation, at: now) }
+        if shouldDispatchHeartbeat {
+            let generation = sampleGeneration
+            captureQueue.async { [weak self] in self?.receive(event, generation: generation, at: now) }
+        }
     }
 
     private func startWatchdog(_ generation: UInt64) {

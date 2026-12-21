@@ -1,3 +1,5 @@
+import AppKit
+import AVFoundation
 import Darwin
 import Foundation
 
@@ -143,10 +145,10 @@ private final class Peer {
         try check(serial.snapshot.targetAttached && serial.snapshot.leds == KeyboardLEDs(raw: leds), "target/LEDs")
     }
 
-    func releases(x: UInt16 = 2048, y: UInt16 = 2048) throws {
-        try expect(keyboard())
+    func releases(x: UInt16 = 2048, y: UInt16 = 2048, line: Int = #line) throws {
+        try expect(keyboard(), line: line)
         try send(keyACK)
-        try expect(mouse(x: x, y: y))
+        try expect(mouse(x: x, y: y), line: line)
         try send(mouseACK)
     }
 
@@ -183,6 +185,7 @@ private final class Peer {
 @main
 enum IntegrationChecks {
     static func main() throws {
+        setbuf(stdout, nil)
         let start = uptime
         try pairedHotplug()
         try videoPermission()
@@ -197,11 +200,165 @@ enum IntegrationChecks {
         try samePathReconnect()
         try reconnect()
         try typing()
+        try typingMultiline()
         try typingInterlocks()
         try typingNegativeReply()
         try MainActor.assumeIsolated { try exitTimeout() }
         try transfers()
+        try MainActor.assumeIsolated { try canvasInput() }
+        try MainActor.assumeIsolated { try AudioLifecycleChecks.runAll() }
         print(String(format: "Integration checks passed in %.3f s", uptime - start))
+    }
+
+    // A visible-to-routing window without ordering anything onscreen or activating the app.
+    private final class BackgroundWindow: NSWindow {
+        override var isVisible: Bool { true }
+    }
+
+    @MainActor private static func canvasInput() throws {
+        _ = NSApplication.shared
+        let serial = KVMSerial(discovery: VirtualPorts().discovery)
+        let peer = try Peer(serial)
+        try peer.handshake(serial)
+        let rect = NSRect(x: 0, y: 0, width: 640, height: 360)
+        let window = BackgroundWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        let canvas = PixelView(session: AVCaptureSession(), serial: serial)
+        window.contentView = canvas
+        canvas.allowsBackgroundInput = true
+        canvas.updateTrackingAreas()
+        try check(canvas.trackingAreas.contains { $0.options.contains([.mouseMoved, .activeInKeyWindow]) } &&
+                  !canvas.trackingAreas.contains { $0.options.contains([.mouseMoved, .activeAlways]) }, "background hover area")
+        canvas.setMagnificationScale(2)
+        canvas.routingState = .forwarding
+        canvas.onAdjustmentChanged = { [weak canvas] in
+            guard let canvas else { return }
+            canvas.routingState = canvas.isAdjustingWindow ? .resizeMode : .forwarding
+        }
+        func event(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags = [], dx: CGFloat = 0) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: NSPoint(x: 320 + dx, y: 180), modifierFlags: flags,
+                               timestamp: uptime, windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                               clickCount: 1, pressure: 1)!
+        }
+        canvas.mouseMoved(with: event(.mouseMoved, dx: 80))
+        try peer.expectQuiet(for: 0.04)
+        canvas.mouseDown(with: event(.leftMouseDown))
+        try peer.expect(mouse(1))
+        try peer.send(mouseACK)
+        canvas.rightMouseDown(with: event(.rightMouseDown, .option))
+        try check(canvas.isAdjustingWindow && !canvas.routesInput && canvas.input.buttons == 0, "pan kept remote press")
+        canvas.mouseDragged(with: event(.leftMouseDragged, dx: 30))
+        canvas.mouseUp(with: event(.leftMouseUp))
+        try check(canvas.isAdjustingWindow, "unrelated release ended pan")
+        try peer.releases()
+        // A reset keeps the port ready. Until the mouse ACK arrives another
+        // reset can legitimately share this pair instead of emitting a new one.
+        try wait("neutral after pan") { serial.snapshot.lastReleaseConfirmed == true }
+        canvas.rightMouseDragged(with: event(.rightMouseDragged, .option, dx: 20))
+        canvas.rightMouseUp(with: event(.rightMouseUp))
+        try check(!canvas.isAdjustingWindow && canvas.routesInput && canvas.input.buttons == 0, "pan failed to end")
+        canvas.mouseDown(with: event(.leftMouseDown, [.option, .shift]))
+        canvas.rightMouseUp(with: event(.rightMouseUp))
+        try check(canvas.isAdjustingWindow, "wrong button cancelled left pan")
+        canvas.cancelAdjustment()
+        try check(!canvas.isAdjustingWindow && canvas.input.buttons == 0, "cancel stuck")
+        try peer.releases()
+        try wait("neutral after cancel") { serial.snapshot.lastReleaseConfirmed == true }
+        canvas.routingState = .forwarding
+        canvas.cmdVPastesRemote = true
+        try peer.releases()
+        try wait("neutral after remap") { serial.snapshot.lastReleaseConfirmed == true }
+        func key(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: .command, timestamp: uptime,
+                             windowNumber: window.windowNumber, context: nil, characters: "v",
+                             charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9)!
+        }
+        // Independent of keys the user happens to hold on the physical Mac.
+        canvas.flagsChanged(with: NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [],
+            timestamp: uptime, windowNumber: window.windowNumber, context: nil, characters: "",
+            charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55)!)
+        try check(canvas.performKeyEquivalent(with: key(.keyDown)), "remote paste ignored")
+        canvas.keyUp(with: key(.keyUp))
+        for packet in [keyboard(1), keyboard(1, 25), keyboard()] {
+            try peer.expect(packet)
+            try peer.send(keyACK)
+        }
+        try peer.expectQuiet(for: 0.04)
+        print("PASS background hover isolation, pan button ownership, neutral PTY releases and remote Ctrl+V")
+
+        let snapshot = CaptureSnapshot(state: .live(rect.size), generation: 17, activeDeviceUniqueID: "A", message: "")
+        let source = VideoSource(snapshot)!
+        let image = CGContext(data: nil, width: 16, height: 9, bitsPerComponent: 8, bytesPerRow: 64,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        var screen = ScreenSession()
+        let request = screen.beginFreeze(source)!
+        canvas.routingState = screen.pause ?? .forwarding
+        try peer.releases()
+        try wait("freeze release") { serial.snapshot.lastReleaseConfirmed == true }
+        canvas.mouseDragged(with: event(.leftMouseDragged))
+        canvas.mouseUp(with: event(.leftMouseUp))
+        canvas.keyDown(with: key(.keyDown))
+        try peer.expectQuiet(for: 0.04)
+        try check(screen.receive(image, for: request), "freeze completion")
+        canvas.setFrozenImage(screen.image)
+        let ocr = screen.beginOCR(source, changeCount: 7)
+        _ = screen.beginSelection(ocr)
+        canvas.routingState = screen.pause ?? .forwarding
+        canvas.beginRegionSelection(frozenImage: image)
+        canvas.onRegionCancelled = { [weak canvas] in
+            _ = screen.endSelection(cancel: true)
+            canvas?.setFrozenImage(screen.image)
+            canvas?.routingState = screen.pause ?? .forwarding
+        }
+        canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: uptime,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53)!)
+        try check(canvas.isFrozen && !canvas.isSelectingRegion && !canvas.routesInput, "Esc restored forwarding")
+        canvas.keyDown(with: key(.keyDown))
+        canvas.mouseDragged(with: event(.leftMouseDragged))
+        canvas.mouseUp(with: event(.leftMouseUp))
+        try peer.expectQuiet(for: 0.04)
+        screen.invalidate()
+        canvas.endRegionSelection()
+        canvas.setFrozenImage(screen.image)
+        canvas.routingState = .waitingForVideo
+        try check(!canvas.isFrozen && !screen.accepts(ocr, video: snapshot, exiting: false), "stale frame or OCR")
+        print("PASS freeze wait blocks HID, Esc restores user freeze, offline invalidates frame and OCR")
+
+        // The live source changed shape while the square frame remained frozen.
+        canvas.resetMagnification()
+        let square = image.cropping(to: CGRect(x: 0, y: 0, width: 9, height: 9))!
+        var selection: RegionSelectionResult?
+        canvas.onRegionSelected = { selection = $0 }
+        canvas.aspect = 1
+        canvas.beginRegionSelection(frozenImage: square)
+        canvas.aspect = 16.0 / 9.0
+        let overlay = canvas.subviews.last!
+        func dragEvent(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: [],
+                               timestamp: uptime, windowNumber: window.windowNumber, context: nil,
+                               eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        overlay.mouseDown(with: dragEvent(.leftMouseDown, x: 10, y: 50))
+        overlay.mouseDragged(with: dragEvent(.leftMouseDragged, x: 80, y: 120))
+        overlay.mouseUp(with: dragEvent(.leftMouseUp, x: 80, y: 120))
+        try check(selection == .invalid && !canvas.isSelectingRegion, "black bar accepted after format change")
+        canvas.setFrozenImage(nil)
+
+        // Send directly to the view. Never post generated events to the system.
+        func scroll(_ phase: Int64) -> NSEvent {
+            let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)!
+            cg.flags = .maskAlternate
+            cg.location = CGPoint(x: 320, y: (NSScreen.screens.first?.frame.height ?? 720) - 180)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            return NSEvent(cgEvent: cg)!
+        }
+        let changed = scroll(2), began = scroll(1)
+        for _ in 0..<23 { canvas.scrollWheel(with: changed) }
+        canvas.scrollWheel(with: began) // Previous gesture lost its end event.
+        try check(canvas.magnificationScale == 1, "zoom accumulated across gestures")
+        for _ in 0..<23 { canvas.scrollWheel(with: changed) }
+        try check(canvas.magnificationScale == 1.5, "precise zoom threshold")
+        print("PASS frozen aspect rejects black bars, interrupted Option scroll resets its threshold")
     }
 
     private static func pairedHotplug() throws {
@@ -566,14 +723,12 @@ enum IntegrationChecks {
         try wait("text cancellation") { result != nil }
         let partial = TextTypingProgress(confirmedCount: 1, totalCount: 2, uncertainInFlight: true)
         try check(result == .cancelled(partial), "incorrect confirmed/uncertain count \(String(describing: result))")
-        try peer.send(keyACK)
-        try peer.expect(keyboard())
-        try peer.send(keyACK)
-        try peer.expect(mouse())
-        try peer.send(mouseACK)
-        try wait("cancel release barrier") { serial.snapshot.queuedFrames == 0 }
+        // Restart before the old press ACK. Its late ACK must not advance
+        // the new text or bypass either the release barrier or the LED check.
         result = nil
         serial.startTypingASCII("a", onProgress: { _ in }, onComplete: { result = $0 })
+        try peer.send(keyACK)
+        try peer.releases()
         try peer.typingPreflight()
         for packet in [keyboard(0, 4), keyboard()] {
             try peer.expect(packet)
@@ -585,6 +740,28 @@ enum IntegrationChecks {
         try check(result == .completed(TextTypingProgress(confirmedCount: 1, totalCount: 1, uncertainInFlight: false)),
                   "failed to resume typing after cancellation")
         print("PASS typing confirms on key-up only, cancellation releases pending key, clean restart")
+    }
+
+    private static func typingMultiline() throws {
+        let serial = KVMSerial()
+        let peer = try Peer(serial)
+        defer { peer.unplug() }
+        try peer.handshake(serial)
+        var result: TextTypingResult?
+        serial.startTypingASCII("a\r\n\t1", allowMultiline: true, onProgress: { _ in }, onComplete: { result = $0 })
+        try peer.typingPreflight()
+        for usage: UInt8 in [4, 40, 43, 30] { // a, Enter (collapsed CRLF), Tab, 1
+            try peer.expect(keyboard(0, usage))
+            try peer.send(keyACK)
+            try peer.expect(keyboard())
+            try peer.send(keyACK)
+        }
+        try peer.expect(frame(1, []))
+        try peer.replyInfo(attached: true)
+        try wait("multiline typing completed") { result != nil }
+        try check(result == .completed(TextTypingProgress(confirmedCount: 4, totalCount: 4, uncertainInFlight: false)),
+                  "multiline typing result \(String(describing: result))")
+        print("PASS multiline ASCII typing (CRLF -> single Enter, Tab -> HID 43)")
     }
 
     private static func typingInterlocks() throws {

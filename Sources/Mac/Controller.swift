@@ -62,17 +62,18 @@ struct VideoSerialPairing {
 
 /// Only actual buttons are interactive. The rest of the HUD owns its entire click,
 /// even if focusing the canvas causes it to disappear before mouse-up.
-private final class StatusHUD: NSVisualEffectView {
+final class StatusHUD: NSVisualEffectView {
     private let video = NSTextField(labelWithString: "")
     private let input = NSTextField(labelWithString: "")
     private let retryVideo = NSButton(title: "重连画面", target: nil, action: nil)
     private let retryInput = NSButton(title: "重连键鼠", target: nil, action: nil)
+    private let openSettings = NSButton(title: "打开系统设置", target: nil, action: nil)
     private let cancel = NSButton(title: "取消", target: nil, action: nil)
     private let progress = NSProgressIndicator()
     private let actions = NSStackView()
     var focusCanvas: (() -> Void)?
 
-    init(canvas: PixelView, controller: Controller) {
+    init(canvas: NSView, controller: Controller) {
         super.init(frame: .zero)
         material = .hudWindow
         state = .active
@@ -98,6 +99,7 @@ private final class StatusHUD: NSVisualEffectView {
         for (button, id, action) in [
             (retryVideo, "kvm.reconnectVideo", #selector(Controller.reconnectVideo)),
             (retryInput, "kvm.reconnectInput", #selector(Controller.reconnectInput)),
+            (openSettings, "kvm.openCameraSettings", #selector(Controller.openCameraSettings)),
             (cancel, "kvm.cancelTyping", #selector(Controller.cancelTyping))
         ] {
             button.setAccessibilityIdentifier(id)
@@ -112,37 +114,52 @@ private final class StatusHUD: NSVisualEffectView {
         let stack = NSStackView(views: [video, input, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 3
+        stack.spacing = 1
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
             leadingAnchor.constraint(equalTo: canvas.leadingAnchor, constant: 10),
-            topAnchor.constraint(equalTo: canvas.topAnchor, constant: 10),
+            topAnchor.constraint(equalTo: canvas.topAnchor, constant: 4),
             trailingAnchor.constraint(lessThanOrEqualTo: canvas.trailingAnchor, constant: -10),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 5),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
-            progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 65)
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+            progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 48)
         ])
     }
 
     required init?(coder: NSCoder) { nil }
 
+    func fitToCanvas() {
+        guard let size = superview?.bounds.size else { return }
+        let narrow = size.width < 260
+        if (retryVideo.title == "重连") != narrow {
+            retryVideo.title = narrow ? "重连" : "重连画面"
+            openSettings.title = narrow ? "设置" : "打开系统设置"
+        }
+        let compact = size.height < 120
+        if video.isHidden != compact { video.isHidden = compact }
+    }
+
     func display(videoLine: String, inputLine: String, retryCapture: Bool, retrySerial: Bool,
-                 typing: TextTypingProgress?, forwarding: Bool) {
-        isHidden = forwarding
+                 showCameraSettings: Bool, typing: TextTypingProgress?, hidden: Bool, typingIsSecret: Bool = false) {
+        isHidden = hidden
+        fitToCanvas()
         video.stringValue = videoLine
         video.toolTip = videoLine
         input.stringValue = inputLine
         input.toolTip = inputLine
         toolTip = videoLine + "\n" + inputLine
-        retryVideo.isHidden = !retryCapture
-        retryInput.isHidden = !retrySerial
+        // A target may disappear during typing. Reserve the action row for
+        // cancellation until the driver has confirmed the pending release.
+        retryVideo.isHidden = typing != nil || !retryCapture
+        retryInput.isHidden = typing != nil || !retrySerial || retryCapture || showCameraSettings
+        openSettings.isHidden = typing != nil || !showCameraSettings
         cancel.isHidden = typing == nil
-        progress.isHidden = typing == nil
-        actions.isHidden = !retryCapture && !retrySerial && typing == nil
-        if let typing {
+        progress.isHidden = typing == nil || typingIsSecret
+        actions.isHidden = !retryCapture && !retrySerial && !showCameraSettings && typing == nil
+        if let typing, !typingIsSecret {
             progress.maxValue = Double(typing.totalCount)
             progress.doubleValue = Double(typing.confirmedCount)
         }
@@ -208,7 +225,9 @@ final class TerminationAttempt {
 final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private let capture = Capture()
     private let serial = KVMSerial()
+    private let audio = AudioMonitor()
     private let controls = NSMenu(title: "控制")
+    private let statusMenu = NSMenu(title: "NanoKVM 状态栏")
     private let defaults = UserDefaults.standard
     private lazy var pairing = VideoSerialPairing(saved: defaults.dictionary(forKey: VideoSerialPairing.defaultsKey)
                                                    as? [String: String] ?? [:])
@@ -216,12 +235,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var canvas: PixelView?
     private var transfer: USBTransfer?
     private var hud: StatusHUD?
+    private var quickBar: QuickToolbarView?
+    private var toast: ToastBanner?
+    private var magnifyBadge: MagnifyBadgeView?
+    private var statusItem: NSStatusItem?
     private var focusObservation: NSKeyValueObservation?
     private var trackingMenus = Set<ObjectIdentifier>()
     private var deviceMenu: NSMenu?
     private var portMenu: NSMenu?
+    private var audioDeviceMenu: NSMenu?
     private var menuVideoStatus: NSMenuItem?
     private var menuInputStatus: NSMenuItem?
+    private var closeMenuItem: NSMenuItem?
     private var sheetOpening = false
     private var termination: TerminationAttempt?
     private var exitPending: Bool { termination != nil }
@@ -230,24 +255,67 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var switchingVideo = false
     private var targetSession: UInt64 = 0
     private var typing: TextTypingProgress?
+    private var typingIsSecret = false
     private var cancelling = false
     private var pixels = CGSize(width: 1920, height: 1080)
     private var zoom: CGFloat = 1
+    private var metrics: CaptureMetrics?
+    private var audioState: AudioMonitorState = .off
+    private var viewOnlyMode = false
+    private var screenSession = ScreenSession()
+    private var frozen: Bool { screenSession.pause == .frozen }
+    private var selectingForOCR: Bool { screenSession.pause == .selectingRegion }
+    private var canStartOCR: Bool { !switchingVideo && video.isLive && screenSession.canStartOCR }
+    private var optionPeek = false
+    private var toolbarHideWork: DispatchWorkItem?
+    private var isFullScreen = false
+    private var savedWindowedFrame: NSRect?
+    private var savedWindowedZoom: CGFloat = 1
+    private var savedPresentationOptions: NSApplication.PresentationOptions = []
+    private var lastSnapToastTime: TimeInterval = 0
     private var video = CaptureSnapshot(state: .waitingForPermission, generation: 0,
                                         activeDeviceUniqueID: nil, message: "正在等待画面…")
     private lazy var keyboard = serial.snapshot
+
+    private var pinnedToolbar: Bool { defaults.bool(forKey: "pinnedToolbar") }
+    private var showsFocusBorder: Bool {
+        defaults.object(forKey: "showsFocusBorder") == nil ? true : defaults.bool(forKey: "showsFocusBorder")
+    }
+    private var showsShadow: Bool { defaults.bool(forKey: "showsShadow") }
+    private var showsMenuBarIcon: Bool {
+        defaults.object(forKey: "showsMenuBarIcon") == nil ? true : defaults.bool(forKey: "showsMenuBarIcon")
+    }
+    private var audioOnlyWhenActive: Bool {
+        defaults.object(forKey: "audioOnlyWhenActive") == nil ? true : defaults.bool(forKey: "audioOnlyWhenActive")
+    }
+    private var audioVolume: Float {
+        defaults.object(forKey: "audioVolume") == nil ? 0.85 : defaults.float(forKey: "audioVolume")
+    }
+    private var keyboardMappingMode: KeyboardMappingMode {
+        defaults.string(forKey: "keyboardMappingMode").flatMap(KeyboardMappingMode.init(rawValue:)) ?? .standard
+    }
+    private var cmdVPastesRemote: Bool { defaults.bool(forKey: "cmdVPastesRemote") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
         let appMenu = NSMenu()
         menu.addItem(withTitle: "NanoKVM", action: nil, keyEquivalent: "").submenu = appMenu
-        for (title, key) in [("关闭窗口并退出", "w"), ("退出 NanoKVM 原生窗口", "q")] {
-            appMenu.addItem(withTitle: title, action: #selector(NSApplication.terminate(_:)), keyEquivalent: key).target = NSApp
-        }
+        appMenu.addItem(withTitle: "隐藏 NanoKVM 原生窗口", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h").target = NSApp
+        appMenu.addItem(.separator())
+        let closeItem = appMenu.addItem(withTitle: "关闭窗口并退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "w")
+        closeItem.target = NSApp
+        closeMenuItem = closeItem
+        let quitItem = appMenu.addItem(withTitle: "退出 NanoKVM 原生窗口", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quitItem.target = NSApp
+        updateCloseMenuShortcut()
         menu.addItem(withTitle: controls.title, action: nil, keyEquivalent: "").submenu = controls
         controls.delegate = self
         controls.autoenablesItems = false
         NSApp.mainMenu = menu
+
+        statusMenu.delegate = self
+        statusMenu.autoenablesItems = false
+        applyStatusItemPreference()
 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(screensChanged(_:)),
@@ -255,6 +323,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         center.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         center.addObserver(self, selector: #selector(menuEnded(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
         createWindowIfPossible()
+    }
+
+    private func applyStatusItemPreference() {
+        if showsMenuBarIcon {
+            if statusItem == nil {
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                item.button?.image = NSImage(systemSymbolName: "display", accessibilityDescription: "NanoKVM 原生窗口")
+                item.button?.toolTip = "NanoKVM 原生窗口"
+                item.menu = statusMenu
+                statusItem = item
+            }
+        } else if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
     }
 
     private func createWindowIfPossible() {
@@ -275,7 +358,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         self.window = window
         window.title = "NanoKVM 原生窗口"
         window.isOpaque = true
-        window.hasShadow = false
         window.backgroundColor = .black
         window.isReleasedWhenClosed = false
         window.acceptsMouseMovedEvents = true
@@ -283,26 +365,95 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
         let canvas = PixelView(session: capture.session, serial: serial)
         self.canvas = canvas
-        transfer = USBTransfer(window: window)
+        let transfer = USBTransfer(window: window)
+        transfer.canStartTransfer = { [weak self] in
+            guard let self else { return false }
+            return !self.exitPending && !self.shuttingDown
+        }
+        self.transfer = transfer
         canvas.resizeLocked = defaults.bool(forKey: "resizeLocked")
         canvas.allowsBackgroundInput = defaults.bool(forKey: "backgroundControl")
-        canvas.onPasteText = { [weak self] text in self?.transfer?.offerClipboard(text) }
+        canvas.showLocalCursor = defaults.bool(forKey: "showLocalCursor")
+        canvas.showsFocusBorder = showsFocusBorder
+        canvas.mappingMode = keyboardMappingMode
+        canvas.cmdVPastesRemote = cmdVPastesRemote
+        canvas.sourcePixels = pixels
+
+        canvas.onPasteText = { [weak self] text in self?.handleSmartPaste(text) }
         canvas.canDropFiles = { [weak self] in
             guard let self else { return false }
             return self.transfer?.canDrop == true && self.typing == nil && !self.exitPending
         }
         canvas.onDropFiles = { [weak self] urls in self?.transfer?.accept(urls) == true }
-        canvas.onResize = { [weak self] width in
+        canvas.onResize = { [weak self] width, snappedToNative in
             guard let self, let window = self.window else { return }
             self.zoom = width * window.backingScaleFactor / self.pixels.width
             self.saveFrame()
+            if snappedToNative {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastSnapToastTime > 1.2 {
+                    self.lastSnapToastTime = now
+                    self.toast?.show("100% · 1:1 原生像素（按住 Shift 可自由微调）", duration: 1.4)
+                }
+            }
         }
         canvas.onAdjustmentChanged = { [weak self] in self?.refresh() }
         canvas.onRestore = { [weak self] in self?.restoreNativeSize() }
         canvas.onCancelTyping = { [weak self] in self?.cancelTyping() }
         canvas.onActivate = { [weak self] in self?.focusCanvas() }
+        canvas.onMagnificationChanged = { [weak self] scale in
+            guard let self else { return }
+            self.magnifyBadge?.update(scale: scale)
+            self.refresh()
+        }
+        canvas.onOptionPeekChanged = { [weak self] peeking in
+            guard let self else { return }
+            self.optionPeek = peeking
+            self.updateQuickBarVisibility()
+        }
+        canvas.onRequestContextMenu = { [weak self] event in
+            guard let self, let canvas = self.canvas else { return }
+            self.menuNeedsUpdate(self.controls)
+            NSMenu.popUpContextMenu(self.controls, with: event, for: canvas)
+        }
+        canvas.onRegionSelected = { [weak self] normalizedRect in
+            self?.completeOCRSelection(normalizedRect)
+        }
+        canvas.onRegionCancelled = { [weak self] in
+            self?.cancelOCRSelection()
+        }
+
         window.contentView = canvas
         window.delegate = self
+
+        let quickBar = QuickToolbarView(canvas: canvas)
+        quickBar.onOCR = { [weak self] in self?.beginRegionOCR() }
+        quickBar.onScreenshotCopy = { [weak self] in self?.copyNativeScreenshot() }
+        quickBar.onQuickText = { [weak self] in self?.openQuickSendText() }
+        quickBar.onToggleMagnify = { [weak self] in self?.toggleMagnification() }
+        quickBar.onToggleViewOnly = { [weak self] in self?.toggleViewOnly() }
+        quickBar.onToggleFreeze = { [weak self] in self?.toggleFreezeFrame() }
+        quickBar.onToggleAudio = { [weak self] in self?.toggleAudioMonitor() }
+        quickBar.onRestoreNative = { [weak self] in self?.restoreNativeSize() }
+        quickBar.onToggleFullScreen = { [weak self] in self?.toggleFullScreen() }
+        quickBar.onToggleFloating = { [weak self] in self?.toggleFloating() }
+        quickBar.onShowMenu = { [weak self] anchor in
+            guard let self else { return }
+            self.menuNeedsUpdate(self.controls)
+            self.controls.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+        }
+        quickBar.onHoverChanged = { [weak self] _ in self?.updateQuickBarVisibility() }
+        quickBar.setVisible(false, animated: false)
+        self.quickBar = quickBar
+
+        let toast = ToastBanner(canvas: canvas)
+        self.toast = toast
+
+        let magnifyBadge = MagnifyBadgeView(canvas: canvas)
+        magnifyBadge.onReset = { [weak self] in self?.canvas?.resetMagnification() }
+        self.magnifyBadge = magnifyBadge
+        toast.badge = magnifyBadge
+
         let hud = StatusHUD(canvas: canvas, controller: self)
         hud.focusCanvas = { [weak self] in
             guard let self else { return }
@@ -310,6 +461,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self.focusCanvas()
         }
         self.hud = hud
+        canvas.onOverlayLayout = { [weak quickBar, weak toast, weak hud] in
+            quickBar?.fitToCanvas()
+            toast?.fitToCanvas()
+            hud?.fitToCanvas()
+        }
+
         focusObservation = window.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -324,7 +481,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             if old.phase != snapshot.phase || old.targetAttached != snapshot.targetAttached ||
                 old.error != snapshot.error || old.lastInputWarning != snapshot.lastInputWarning ||
                 old.selectedPath != snapshot.selectedPath || old.activePath != snapshot.activePath ||
-                old.generation != snapshot.generation {
+                old.generation != snapshot.generation || old.leds != snapshot.leds {
                 self.refresh()
             }
         }
@@ -336,8 +493,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         capture.onSize = { [weak self] size in
             guard let self, !self.shuttingDown else { return }
             self.pixels = size
+            self.canvas?.sourcePixels = size
             self.canvas?.aspect = size.width / size.height
-            self.fit()
+            if !self.isFullScreen { self.fit() }
+        }
+        capture.onMetrics = { [weak self] metrics in
+            guard let self, !self.shuttingDown else { return }
+            self.metrics = metrics
+            self.updateQuickBarState()
+            if self.hud?.isHidden == false || !self.trackingMenus.isEmpty { self.refresh() }
         }
         capture.onSnapshot = { [weak self] snapshot in
             guard let self, !self.shuttingDown else { return }
@@ -346,11 +510,30 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             let changed = snapshot.activeDeviceUniqueID != self.video.activeDeviceUniqueID ||
                           snapshot.generation != self.video.generation
             let becameLive = snapshot.isLive && (changed || !self.video.isLive)
+            if changed || !snapshot.isLive { self.invalidateScreen() }
             self.video = snapshot
             self.pairing.observe(snapshot)
             if becameLive { self.connectPairedInput() }
             self.refresh()
         }
+        audio.shouldMute = { [weak self] in self?.audioShouldMute ?? true }
+        updateAudioMutePolicy()
+        audio.setVolume(audioVolume)
+        audio.onStateChanged = { [weak self] state in
+            guard let self, !self.shuttingDown else { return }
+            self.audioState = state
+            if case .permissionDenied = state {
+                self.toast?.show("麦克风权限未开启，无法监听 HDMI 音频", duration: 3.0)
+            } else {
+                switch state {
+                case .noDevice, .ambiguous, .boundDeviceMissing, .failed, .interrupted:
+                    self.toast?.show(state.summary, duration: 3)
+                default: break
+                }
+            }
+            self.refresh()
+        }
+
         focusCanvas()
         refresh()
         serial.startHotplugMonitor()
@@ -372,19 +555,32 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func applyWindowOptions() {
         guard let window else { return }
-        window.level = defaults.bool(forKey: "floating") ? .floating : .normal
+        window.hasShadow = showsShadow && !isFullScreen
+        if !isFullScreen {
+            window.level = defaults.bool(forKey: "floating") ? .floating : .normal
+        }
         if defaults.bool(forKey: "allSpaces") { window.collectionBehavior.insert(.canJoinAllSpaces) }
         else { window.collectionBehavior.remove(.canJoinAllSpaces) }
     }
 
+    private var audioShouldMute: Bool {
+        AudioPlaybackPolicy.shouldMute(onlyWhenActive: audioOnlyWhenActive, appActive: NSApp.isActive,
+            hidden: NSApp.isHidden, keyWindow: window?.isKeyWindow == true, visible: window?.isVisible == true,
+            minimized: window?.isMiniaturized != false)
+    }
+
+    private func updateAudioMutePolicy() {
+        audio.setTemporarilyMuted(audioShouldMute)
+    }
+
     private func saveFrame() {
-        guard let window else { return }
+        guard let window, !isFullScreen else { return }
         defaults.set(NSStringFromRect(window.frame), forKey: "frame")
         defaults.set(Double(zoom), forKey: "zoom")
     }
 
     private func fit() {
-        guard let window, let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        guard let window, !isFullScreen, let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let center = NSPoint(x: window.frame.midX, y: window.frame.midY)
         let frame = fittedFrame(pixels: pixels, zoom: zoom, area: screen.visibleFrame,
                                 scale: screen.backingScaleFactor, center: center)
@@ -393,35 +589,74 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     @objc private func screensChanged(_ notification: Notification) {
-        if window == nil { createWindowIfPossible() }
-        else { fit(); refresh() }
+        if window == nil {
+            createWindowIfPossible()
+        } else if isFullScreen, let window, let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first {
+            window.setFrame(screen.frame, display: true)
+            refresh()
+        } else {
+            fit()
+            refresh()
+        }
     }
 
-    func windowDidChangeBackingProperties(_ notification: Notification) { fit() }
-    func windowDidChangeScreen(_ notification: Notification) { fit() }
+    private func syncPresentationOptions() {
+        let shouldHideSystemChrome = isFullScreen && !shuttingDown && !NSApp.isHidden &&
+            NSApp.isActive && window?.isKeyWindow == true && window?.isMiniaturized == false
+        NSApp.presentationOptions = shouldHideSystemChrome
+            ? savedPresentationOptions.union([.autoHideMenuBar, .autoHideDock])
+            : savedPresentationOptions
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) { if !isFullScreen { fit() } }
+    func windowDidChangeScreen(_ notification: Notification) { if !isFullScreen { fit() } }
     func windowDidMove(_ notification: Notification) { saveFrame() }
     func windowDidMiniaturize(_ notification: Notification) {
         canvas?.cancelAdjustment()
         canvas?.releaseInput()
+        syncPresentationOptions()
+        updateAudioMutePolicy()
         refresh()
     }
-    func windowDidDeminiaturize(_ notification: Notification) { refresh() }
-    func windowDidBecomeKey(_ notification: Notification) { refresh() }
+    func windowDidDeminiaturize(_ notification: Notification) {
+        syncPresentationOptions()
+        updateAudioMutePolicy()
+        refresh()
+    }
+    func windowDidBecomeKey(_ notification: Notification) {
+        syncPresentationOptions()
+        updateAudioMutePolicy()
+        refresh()
+    }
     func windowDidResignKey(_ notification: Notification) {
         canvas?.cancelAdjustment()
+        syncPresentationOptions()
         if defaults.bool(forKey: "backgroundControl") { canvas?.releaseInput() }
+        updateAudioMutePolicy()
         refresh()
     }
     func applicationDidHide(_ notification: Notification) {
         canvas?.cancelAdjustment()
         canvas?.releaseInput()
+        syncPresentationOptions()
+        updateAudioMutePolicy()
         refresh()
     }
-    func applicationDidUnhide(_ notification: Notification) { refresh() }
-    func applicationDidBecomeActive(_ notification: Notification) { refresh() }
+    func applicationDidUnhide(_ notification: Notification) {
+        syncPresentationOptions()
+        updateAudioMutePolicy()
+        refresh()
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        syncPresentationOptions()
+        updateAudioMutePolicy()
+        refresh()
+    }
     func applicationDidResignActive(_ notification: Notification) {
         canvas?.cancelAdjustment()
+        syncPresentationOptions()
         if defaults.bool(forKey: "backgroundControl") { canvas?.releaseInput() }
+        updateAudioMutePolicy()
         refresh()
     }
 
@@ -457,6 +692,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     private func route(window: PixelWindow, canvas: PixelView, ignoringMenu: Bool = false) -> InputRoutingState {
         if exitPending || sheetOpening || window.attachedSheet != nil { return .sheetOpen }
+        if let pause = screenSession.pause { return pause }
+        if viewOnlyMode { return .viewOnly }
         if !ignoringMenu && !trackingMenus.isEmpty { return .menuOpen }
         if canvas.isAdjustingWindow { return .resizeMode }
         if !video.isLive {
@@ -485,6 +722,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     private var videoLine: String {
+        if let metrics, video.isLive { return "画面在线 · \(metrics.summary)" }
         if let size = video.size { return "画面在线 · \(Int(size.width)) × \(Int(size.height))" }
         return video.message
     }
@@ -508,8 +746,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case .waitingForTarget: return "等待被控机 USB 键鼠…"
         case .neutralizing: return keyboard.error.isEmpty ? "正在释放键鼠…" : keyboard.error
         case .closing: return "正在断开键鼠…"
-        case .ready: return keyboard.lastInputWarning ?? "键鼠已连接"
+        case .ready:
+            if let warning = keyboard.lastInputWarning { return warning }
+            var tags: [String] = []
+            if keyboard.leds?.capsLock == true { tags.append("Caps") }
+            if keyboard.leds?.numLock == true { tags.append("Num") }
+            return tags.isEmpty ? "键鼠已连接" : "键鼠已连接 · \(tags.joined(separator: "/"))"
         }
+    }
+
+    private func updateCloseMenuShortcut() {
+        // Avoid accidental Cmd+W quit while paused when the user trains muscle memory for remote Ctrl+W.
+        closeMenuItem?.keyEquivalent = keyboardMappingMode == .standard ? "w" : ""
     }
 
     private func inputLine(for state: InputRoutingState) -> String {
@@ -520,6 +768,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case .menuOpen: return "菜单打开中，暂停转发"
         case .typingText:
             guard let typing else { return state.statusSummary }
+            if typingIsSecret { return "正在键入密码…" }
             return "正在逐字键入… \(typing.confirmedCount) / \(typing.totalCount)"
         case .keyboardOffline, .checkingKeyboard, .waitingForTarget: return keyboardLine
         case .videoOffline, .waitingForVideo: return state.statusSummary
@@ -527,10 +776,72 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
     }
 
+    private func updateQuickBarState() {
+        guard let canvas, let quickBar else { return }
+        let dotColor: NSColor
+        switch canvas.routingState {
+        case .forwarding: dotColor = .systemGreen
+        case .viewOnly: dotColor = .systemBlue
+        case .frozen, .selectingRegion: dotColor = .systemOrange
+        case .videoOffline, .keyboardOffline, .waitingForTarget, .pairingUnconfirmed: dotColor = .systemRed
+        default: dotColor = .systemYellow
+        }
+        let metricsText: String
+        if let metrics, video.isLive {
+            metricsText = "\(metrics.height)p · \(metrics.displayRateText)"
+        } else if let size = video.size {
+            metricsText = "\(Int(size.height))p"
+        } else {
+            metricsText = "离线"
+        }
+        let state = QuickToolbarView.State(
+            dotColor: dotColor,
+            metricsText: metricsText,
+            capsLock: keyboard.leds?.capsLock == true,
+            numLock: keyboard.leds?.numLock == true,
+            magnified: canvas.magnified,
+            magnificationScale: canvas.magnificationScale,
+            viewOnly: viewOnlyMode,
+            frozen: frozen,
+            audioOn: audio.desiredEnabled,
+            floating: window?.level == .floating,
+            fullScreen: isFullScreen,
+            mappingShortTitle: keyboardMappingMode.shortTitle,
+            videoLive: video.isLive,
+            inputReady: keyboard.ready
+        )
+        quickBar.update(state)
+    }
+
+    private func updateQuickBarVisibility() {
+        guard let quickBar, let canvas else { return }
+        toolbarHideWork?.cancel()
+        toolbarHideWork = nil
+        if hud?.isHidden == false || selectingForOCR || canvas.isSelectingRegion || window?.attachedSheet != nil {
+            quickBar.setVisible(false, animated: false)
+            return
+        }
+        let shouldShow = pinnedToolbar || optionPeek || quickBar.isHovered || viewOnlyMode || frozen
+        if shouldShow {
+            quickBar.setVisible(true)
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let bar = self.quickBar else { return }
+                let keep = self.pinnedToolbar || self.optionPeek || bar.isHovered || self.viewOnlyMode || self.frozen
+                if !keep { bar.setVisible(false) }
+            }
+            toolbarHideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+        }
+    }
+
     private func refresh() {
         guard let window, let canvas, let hud else { return }
         let background = defaults.bool(forKey: "backgroundControl")
         canvas.allowsBackgroundInput = background
+        canvas.mappingMode = keyboardMappingMode
+        canvas.cmdVPastesRemote = cmdVPastesRemote
+        canvas.showsFocusBorder = showsFocusBorder
         let state = route(window: window, canvas: canvas)
         if typing != nil && state != .typingText { cancelTyping() }
         canvas.routingState = state
@@ -548,17 +859,40 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             value.append(input)
         }
         canvas.updateAccessibilityValue(value.joined(separator: "，"))
-        let status = !video.isLive && input != keyboardLine ? "\(keyboardLine) · \(input)" : input
+        let status = !video.isLive && input != keyboardLine ? "\(keyboardLine) · \(input)" :
+            (typing == nil ? keyboard.lastInputWarning ?? input : input)
+        let needsHUD = videoNeedsRetry || keyboard.lastInputWarning != nil || typing != nil ||
+            (video.isLive && !keyboard.connected && pairing.path(for: video) != nil)
+        let hideHUD = state == .selectingRegion || (!needsHUD && (canvas.routesInput || state == .viewOnly || state == .frozen))
         hud.display(videoLine: videoLine, inputLine: status, retryCapture: videoNeedsRetry,
                     retrySerial: pairing.path(for: video) != nil && !switchingVideo &&
                                  !keyboard.connected && keyboard.phase != .connecting,
-                    typing: typing, forwarding: canvas.routesInput && keyboard.lastInputWarning == nil)
+                    showCameraSettings: video.state == .permissionDenied,
+                    typing: typing, hidden: hideHUD, typingIsSecret: typingIsSecret)
+        updateQuickBarState()
+        updateQuickBarVisibility()
+        updateStatusItemIcon()
+    }
+
+    private func updateStatusItemIcon() {
+        guard let button = statusItem?.button else { return }
+        let symbol: String
+        if !video.isLive {
+            symbol = "display.trianglebadge.exclamationmark"
+        } else if viewOnlyMode {
+            symbol = "lock.display"
+        } else if frozen {
+            symbol = "snowflake"
+        } else {
+            symbol = "display"
+        }
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "NanoKVM 原生窗口")
     }
 
     @discardableResult
     private func item(_ menu: NSMenu, _ title: String, action: Selector? = nil, enabled: Bool = true,
-                      checked: Bool = false, value: Any? = nil) -> NSMenuItem {
-        let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+                      checked: Bool = false, value: Any? = nil, keyEquivalent: String = "") -> NSMenuItem {
+        let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: keyEquivalent)
         entry.target = self
         entry.isEnabled = enabled && action != nil
         entry.state = checked ? .on : .off
@@ -566,18 +900,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         return entry
     }
 
-    private func submenu(_ title: String, dynamic: Bool = false) -> NSMenu {
+    private func submenu(_ parent: NSMenu, _ title: String, dynamic: Bool = false) -> NSMenu {
         let menu = NSMenu(title: title)
         menu.autoenablesItems = false
         if dynamic { menu.delegate = self }
-        controls.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+        parent.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
         return menu
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let window, let canvas, !exitPending else { return }
         menu.removeAllItems()
+        guard let window, let canvas, !exitPending, !shuttingDown else { return }
         let idle = window.attachedSheet == nil && typing == nil
+
+        if menu === statusMenu {
+            buildStatusMenu(menu, window: window, canvas: canvas, idle: idle)
+            return
+        }
         if menu === deviceMenu {
             let devices = capture.availableDevices()
             let selected = video.activeDeviceUniqueID ?? capture.selectedDeviceUniqueID
@@ -601,7 +940,53 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             item(menu, "断开键鼠", action: #selector(disconnectInput), enabled: idle && !manuallyDisconnected)
             return
         }
+        if menu === audioDeviceMenu {
+            let saved = audio.selectedDeviceUniqueID
+            item(menu, "自动选择 NanoKVM 音频设备", action: #selector(selectAudioDevice(_:)),
+                 enabled: idle, checked: saved == nil, value: "")
+            menu.addItem(.separator())
+            let devices = audio.availableDevices()
+            for dev in devices {
+                let tag = dev.looksLikeNanoKVM ? "（推荐）" : ""
+                let name = devices.filter { $0.localizedName == dev.localizedName }.count > 1
+                    ? "\(dev.localizedName) · \(dev.uniqueID)" : dev.localizedName
+                item(menu, "\(name)\(tag)", action: #selector(selectAudioDevice(_:)),
+                     enabled: idle, checked: saved == dev.uniqueID, value: dev.uniqueID)
+            }
+            if devices.isEmpty {
+                item(menu, "开启音频监听并授权后可列出设备")
+            }
+            return
+        }
         guard menu === controls else { return }
+        buildControlsMenu(menu, window: window, canvas: canvas, idle: idle)
+    }
+
+    private func buildStatusMenu(_ menu: NSMenu, window: PixelWindow, canvas: PixelView, idle: Bool) {
+        item(menu, videoLine)
+        item(menu, keyboardLine)
+        if audioState != .off { item(menu, audioState.summary) }
+        menu.addItem(.separator())
+        let visible = window.isVisible && !window.isMiniaturized && !NSApp.isHidden
+        item(menu, visible ? "置前显示 NanoKVM 窗口" : "显示 NanoKVM 窗口", action: #selector(bringWindowToFront))
+        item(menu, isFullScreen ? "退出全屏" : "进入全屏", action: #selector(toggleFullScreen), enabled: idle)
+        menu.addItem(.separator())
+        item(menu, "框选 OCR 识字复制（Windows → Mac）", action: #selector(beginRegionOCR), enabled: idle && canStartOCR)
+        item(menu, "原生截图到剪贴板", action: #selector(copyNativeScreenshot), enabled: idle && video.isLive)
+        item(menu, "保存原生 PNG 截图", action: #selector(saveNativeScreenshot), enabled: idle && video.isLive)
+        item(menu, "发送普通文本到 Windows…", action: #selector(openQuickSendText), enabled: idle && video.isLive)
+        item(menu, "发送密码（掩码直输）…", action: #selector(openQuickSendPassword), enabled: idle && video.isLive)
+        menu.addItem(.separator())
+        item(menu, "仅查看模式（防误触）", action: #selector(toggleViewOnly), checked: viewOnlyMode)
+        item(menu, "冻结画面", action: #selector(toggleFreezeFrame), enabled: idle && !selectingForOCR && !switchingVideo && (video.isLive || frozen),
+             checked: frozen)
+        item(menu, "HDMI 音频监听", action: #selector(toggleAudioMonitor), checked: audio.desiredEnabled)
+        item(menu, "窗口置顶", action: #selector(toggleFloating), enabled: !isFullScreen, checked: window.level == .floating)
+        menu.addItem(.separator())
+        item(menu, "退出 NanoKVM 原生窗口", action: #selector(quitFromMenu))
+    }
+
+    private func buildControlsMenu(_ menu: NSMenu, window: PixelWindow, canvas: PixelView, idle: Bool) {
         let state = canvas.routingState
         let reason = inputLine(for: state)
         menuVideoStatus = item(menu, videoLine)
@@ -613,39 +998,128 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             item(menu, "清除输入丢失提示", action: #selector(clearInputWarning))
         }
         menu.addItem(.separator())
+
+        // Screen & OCR (Windows -> Mac)
+        let captureTools = submenu(menu, "截图与识字（Windows → Mac）")
+        item(captureTools, "框选画面 OCR 识字并复制", action: #selector(beginRegionOCR), enabled: idle && canStartOCR)
+        item(captureTools, "整屏 OCR 识字并复制", action: #selector(runFullScreenOCR), enabled: idle && canStartOCR)
+        captureTools.addItem(.separator())
+        item(captureTools, "原生像素截图到剪贴板", action: #selector(copyNativeScreenshot), enabled: idle && video.isLive)
+        item(captureTools, "保存原生 PNG 截图到「图片」", action: #selector(saveNativeScreenshot), enabled: idle && video.isLive)
+        item(captureTools, "打开截图文件夹", action: #selector(openScreenshotsFolder))
+        captureTools.addItem(.separator())
+        item(captureTools, frozen ? "恢复实时画面" : "冻结当前画面",
+             action: #selector(toggleFreezeFrame), enabled: idle && !selectingForOCR && !switchingVideo && (video.isLive || frozen),
+             checked: frozen)
+
+        // Text & Clipboard (Mac -> Windows)
+        let ready = route(window: window, canvas: canvas, ignoringMenu: true).allowsForwarding
+        item(menu, "发送普通文本到 Windows…", action: #selector(openQuickSendText), enabled: idle && video.isLive)
+        item(menu, "发送密码（掩码直输）…", action: #selector(openQuickSendPassword), enabled: idle && video.isLive)
+        item(menu, "将剪贴板英文文本逐字键入…", action: #selector(offerTyping), enabled: ready)
+
+        let keys = submenu(menu, "发送特殊组合键")
+        for combo in SpecialKeyCombo.allCases {
+            item(keys, combo.title, action: #selector(sendCombo(_:)), enabled: ready, value: combo)
+        }
+        menu.addItem(.separator())
+
+        // Window layout, zoom, snap & view-only
+        let layoutMenu = submenu(menu, "窗口尺寸与贴靠")
+        item(layoutMenu, isFullScreen ? "退出全屏" : "沉浸全屏显示", action: #selector(toggleFullScreen), enabled: idle, checked: isFullScreen)
+        layoutMenu.addItem(.separator())
+        for (label, value) in [
+            ("50%（迷你画中画）", CGFloat(0.5)),
+            ("75%", CGFloat(0.75)),
+            ("100% · 1:1 原生像素", CGFloat(1.0)),
+            ("125%", CGFloat(1.25)),
+            ("150%", CGFloat(1.5)),
+            ("适配屏幕最大", CGFloat(99.0))
+        ] {
+            let isCurrent = !isFullScreen && abs(zoom - value) < 0.02
+            item(layoutMenu, label, action: #selector(applyZoomPreset(_:)), enabled: idle && !isFullScreen,
+                 checked: isCurrent, value: Double(value))
+        }
+        layoutMenu.addItem(.separator())
+        for (label, pos) in [
+            ("居中", WindowSnapPosition.center),
+            ("左半屏", .leftHalf),
+            ("右半屏", .rightHalf),
+            ("贴靠左上角", .topLeft),
+            ("贴靠右上角", .topRight),
+            ("贴靠左下角", .bottomLeft),
+            ("贴靠右下角", .bottomRight)
+        ] {
+            item(layoutMenu, label, action: #selector(snapWindow(_:)), enabled: idle && !isFullScreen, value: pos)
+        }
+
         item(menu, "恢复原生大小 (1:1)", action: #selector(restoreNativeSize), enabled: idle)
-        item(menu, canvas.magnified ? "退出局部放大" : "局部放大 2×", action: #selector(toggleMagnification), enabled: idle)
+        let magTitle = canvas.magnified
+            ? String(format: "退出局部放大（当前 %.1f×）", canvas.magnificationScale)
+            : "局部放大 2×（也可用 ⌥+滚轮 调节）"
+        item(menu, magTitle, action: #selector(toggleMagnification), enabled: idle, checked: canvas.magnified)
+        item(menu, "仅查看模式（锁定键鼠防误触）", action: #selector(toggleViewOnly), checked: viewOnlyMode)
         item(menu, "锁定窗口尺寸", action: #selector(toggleResizeLock), enabled: idle, checked: canvas.resizeLocked)
             .toolTip = "转发时，画面边缘也可操作被控机"
-        item(menu, "窗口置顶", action: #selector(toggleFloating), checked: window.level == .floating)
+        item(menu, "窗口置顶", action: #selector(toggleFloating), enabled: !isFullScreen, checked: window.level == .floating)
         item(menu, "在所有桌面显示", action: #selector(toggleSpaces), checked: window.collectionBehavior.contains(.canJoinAllSpaces))
         item(menu, "允许后台转发", action: #selector(toggleBackgroundControl),
              checked: defaults.bool(forKey: "backgroundControl"))
             .toolTip = "窗口在后台可见时也接收直接发给本应用的键鼠操作，不抢占前台焦点"
         menu.addItem(.separator())
-        let ready = route(window: window, canvas: canvas, ignoringMenu: true).allowsForwarding
-        let keys = submenu("发送特殊组合键")
-        for combo in SpecialKeyCombo.allCases {
-            let title: String
-            switch combo {
-            case .ctrlAltDelete: title = "Ctrl + Alt + Del"
-            case .winL: title = "Win + L"
-            case .altTab: title = "Alt + Tab"
-            case .printScreen: title = "Print Screen"
-            case .ctrlShiftEsc: title = "Ctrl + Shift + Esc"
-            case .winTab: title = "Win + Tab"
-            }
-            item(keys, title, action: #selector(sendCombo(_:)), enabled: ready, value: combo)
+
+        // Keyboard mapping
+        let mapMenu = submenu(menu, "键盘映射（\(keyboardMappingMode.shortTitle)）")
+        for mode in KeyboardMappingMode.allCases {
+            item(mapMenu, mode.title, action: #selector(selectMappingMode(_:)),
+                 checked: keyboardMappingMode == mode, value: mode.rawValue)
         }
-        item(menu, "将剪贴板英文文本逐字键入…", action: #selector(offerTyping), enabled: ready)
+        mapMenu.addItem(.separator())
+        item(mapMenu, "⌘V 直接发送 Windows Ctrl+V", action: #selector(toggleCmdVPastesRemote),
+             checked: cmdVPastesRemote)
+            .toolTip = "开启后按 Command+V 使用被控机剪贴板；需传 Mac 文字请用「发送普通文本」"
+
+        // HDMI Audio
+        let audioMenu = submenu(menu, audioState.isRunning ? "HDMI 音频（监听中）" : "HDMI 音频监听")
+        item(audioMenu, audioState.summary)
+        item(audioMenu, audio.desiredEnabled ? "关闭 HDMI 音频监听" : "开启 HDMI 音频监听",
+             action: #selector(toggleAudioMonitor), checked: audio.desiredEnabled)
+        item(audioMenu, "仅窗口活跃时播放音频", action: #selector(toggleAudioOnlyWhenActive),
+             checked: audioOnlyWhenActive)
+        audioMenu.addItem(.separator())
+        for pct in [25, 50, 75, 100] {
+            let level = Float(pct) / 100.0
+            item(audioMenu, "音量 \(pct)%", action: #selector(selectAudioVolume(_:)),
+                 checked: abs(audioVolume - level) < 0.05, value: level)
+        }
+        audioMenu.addItem(.separator())
+        audioDeviceMenu = submenu(audioMenu, "音频输入设备", dynamic: true)
+
+        // Appearance & diagnostics
+        let prefMenu = submenu(menu, "界面与诊断")
+        item(prefMenu, "固定显示顶部悬浮快捷条", action: #selector(togglePinnedToolbar), checked: pinnedToolbar)
+            .toolTip = "关闭时保持无边框纯净画面，按住 Option 键随时显现快捷条"
+        item(prefMenu, "显示焦点状态细边框", action: #selector(toggleFocusBorder), checked: showsFocusBorder)
+        item(prefMenu, "显示窗口阴影", action: #selector(toggleWindowShadow), checked: showsShadow)
+        item(prefMenu, "转发时显示本地光标", action: #selector(toggleShowLocalCursor), checked: canvas.showLocalCursor)
+        item(prefMenu, "在顶部菜单栏显示状态图标", action: #selector(toggleMenuBarIcon), checked: showsMenuBarIcon)
+        prefMenu.addItem(.separator())
+        item(prefMenu, "复制连接诊断信息", action: #selector(copyDiagnostics))
+
         menu.addItem(.separator())
-        deviceMenu = submenu("视频设备", dynamic: true)
-        portMenu = submenu("键鼠串口", dynamic: true)
+        deviceMenu = submenu(menu, "视频设备", dynamic: true)
+        portMenu = submenu(menu, "键鼠串口", dynamic: true)
         item(menu, "选择中转 U 盘…", action: #selector(chooseDrive), enabled: idle && transfer?.canDrop == true)
     }
 
+    // MARK: - Connection & Hardware Actions
+
     @objc fileprivate func reconnectVideo() {
         guard window != nil, !exitPending else { return }
+        switchingVideo = true
+        invalidateScreen()
+        serial.setVideoLive(false)
+        refresh()
         capture.reconnect()
         focusCanvas()
     }
@@ -655,6 +1129,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         manuallyDisconnected = false
         connectPairedInput(force: true)
         focusCanvas()
+    }
+
+    @objc fileprivate func openCameraSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func clearInputWarning() { serial.clearInputWarning() }
@@ -670,9 +1150,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         guard window != nil, !exitPending, let id = sender.representedObject as? String else { return }
         // Revoke the old stream before AVFoundation starts its asynchronous switch.
         switchingVideo = true
+        invalidateScreen()
         serial.setVideoLive(false)
         refresh()
         capture.selectDevice(uniqueID: id)
+        if audio.desiredEnabled {
+            toast?.show("视频设备已切换，如需同步切换声音请在「HDMI 音频」核对音频设备", duration: 3.0)
+        }
         focusCanvas()
     }
 
@@ -689,16 +1173,123 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         focusCanvas()
     }
 
+    // MARK: - Window, Zoom, Layout & Fullscreen Actions
+
+    @objc private func bringWindowToFront() {
+        guard let window else { return }
+        NSApp.unhide(nil)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        focusCanvas()
+    }
+
+    @objc private func quitFromMenu() {
+        NSApp.terminate(nil)
+    }
+
     @objc private func restoreNativeSize() {
-        guard let canvas else { return }
-        if canvas.magnified { canvas.toggleMagnification() }
+        guard let canvas, let window else { return }
+        if isFullScreen { toggleFullScreen() }
+        if canvas.magnified { canvas.resetMagnification() }
         zoom = 1
         fit()
+        let scale = window.backingScaleFactor
+        let actualW = Int((window.frame.width * scale).rounded())
+        let actualH = Int((window.frame.height * scale).rounded())
+        let isExactNative = abs(window.frame.width * scale - pixels.width) <= 0.5 &&
+            abs(window.frame.height * scale - pixels.height) <= 0.5
+        if pixels.width > 0 { zoom = window.frame.width * scale / pixels.width }
         saveFrame()
+        if isExactNative {
+            toast?.show("已恢复 1:1 原生像素（\(actualW)×\(actualH)）", duration: 1.5)
+        } else {
+            let percent = Int((zoom * 100).rounded())
+            toast?.show("屏幕空间有限，已适配为 \(percent)%（\(actualW)×\(actualH)）", duration: 1.8)
+        }
+    }
+
+    @objc private func applyZoomPreset(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Double, !isFullScreen else { return }
+        zoom = CGFloat(value)
+        fit()
+        if let window {
+            zoom = window.frame.width * window.backingScaleFactor / max(1, pixels.width)
+        }
+        saveFrame()
+        let percent = Int((zoom * 100).rounded())
+        toast?.show("窗口缩放已设为 \(percent)%", duration: 1.4)
+    }
+
+    @objc private func snapWindow(_ sender: NSMenuItem) {
+        guard let window, !isFullScreen, let pos = sender.representedObject as? WindowSnapPosition,
+              let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let frame = snappedFrame(pixels: pixels, currentWidth: window.frame.width, position: pos,
+                                 area: screen.visibleFrame, scale: screen.backingScaleFactor)
+        window.setFrame(frame, display: true, animate: true)
+        zoom = window.frame.width * window.backingScaleFactor / max(1, pixels.width)
+        saveFrame()
+    }
+
+    @objc private func toggleFullScreen() {
+        guard let window, !exitPending else { return }
+        canvas?.releaseInput()
+        if isFullScreen {
+            isFullScreen = false
+            canvas?.isFullScreen = false
+            syncPresentationOptions()
+            applyWindowOptions()
+            zoom = savedWindowedZoom
+            let screens = NSScreen.screens
+            let restoredScreen: NSScreen?
+            let preferredCenter: NSPoint
+            if let saved = savedWindowedFrame,
+               let match = screens.first(where: { $0.visibleFrame.intersects(saved) }) {
+                restoredScreen = match
+                preferredCenter = NSPoint(x: saved.midX, y: saved.midY)
+            } else {
+                restoredScreen = window.screen ?? NSScreen.main ?? screens.first
+                let area = restoredScreen?.visibleFrame ?? window.frame
+                preferredCenter = NSPoint(x: area.midX, y: area.midY)
+            }
+            if let screen = restoredScreen {
+                let frame = fittedFrame(pixels: pixels, zoom: zoom, area: screen.visibleFrame,
+                                        scale: screen.backingScaleFactor, center: preferredCenter)
+                window.setFrame(frame, display: true)
+                if pixels.width > 0 { zoom = window.frame.width * screen.backingScaleFactor / pixels.width }
+                saveFrame()
+            } else {
+                fit()
+            }
+            toast?.show("已退出全屏", duration: 1.3)
+        } else {
+            guard let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+            savedPresentationOptions = NSApp.presentationOptions
+            savedWindowedFrame = window.frame
+            savedWindowedZoom = zoom
+            isFullScreen = true
+            canvas?.isFullScreen = true
+            window.hasShadow = false
+            window.level = .normal
+            window.setFrame(screen.frame, display: true)
+            syncPresentationOptions()
+            toast?.show("已进入沉浸全屏（按住 ⌥ 点快捷条退出，或 ⌥+右键打开菜单）", duration: 2.2)
+        }
+        canvas?.needsLayout = true
+        refresh()
     }
 
     @objc private func toggleMagnification() { canvas?.toggleMagnification() }
     @objc private func chooseDrive() { transfer?.chooseDrive() }
+
+    @objc private func toggleViewOnly() {
+        viewOnlyMode.toggle()
+        if viewOnlyMode {
+            canvas?.releaseInput()
+            toast?.show("已开启仅查看模式（键鼠已锁定）", duration: 1.8)
+        } else {
+            toast?.show("已恢复键鼠控制", duration: 1.4)
+        }
+        refresh()
+    }
 
     @objc private func toggleBackgroundControl() {
         let enabled = !defaults.bool(forKey: "backgroundControl")
@@ -715,15 +1306,404 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     @objc private func toggleFloating() {
-        guard let window else { return }
+        guard let window, !isFullScreen else { return }
         defaults.set(window.level != .floating, forKey: "floating")
         applyWindowOptions()
+        refresh()
     }
 
     @objc private func toggleSpaces() {
         guard let window else { return }
         defaults.set(!window.collectionBehavior.contains(.canJoinAllSpaces), forKey: "allSpaces")
         applyWindowOptions()
+    }
+
+    // MARK: - Keyboard Mapping, Audio & Appearance Preferences
+
+    @objc private func selectMappingMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = KeyboardMappingMode(rawValue: raw) else { return }
+        defaults.set(mode.rawValue, forKey: "keyboardMappingMode")
+        canvas?.mappingMode = mode
+        updateCloseMenuShortcut()
+        toast?.show("键位映射：\(mode.title)", duration: 2.0)
+        refresh()
+    }
+
+    @objc private func toggleCmdVPastesRemote() {
+        let next = !cmdVPastesRemote
+        defaults.set(next, forKey: "cmdVPastesRemote")
+        canvas?.cmdVPastesRemote = next
+        toast?.show(next ? "⌘V 将直接发送 Windows Ctrl+V" : "⌘V 已恢复为发送 Mac 剪贴板", duration: 2.0)
+    }
+
+    @objc private func toggleAudioMonitor() {
+        guard !exitPending, !shuttingDown else { return }
+        let next = !audio.desiredEnabled
+        if next {
+            updateAudioMutePolicy()
+            audio.setVolume(audioVolume)
+        }
+        audio.setEnabled(next)
+        if !next { toast?.show("已关闭 HDMI 音频监听", duration: 1.5) }
+    }
+
+    @objc private func toggleAudioOnlyWhenActive() {
+        defaults.set(!audioOnlyWhenActive, forKey: "audioOnlyWhenActive")
+        updateAudioMutePolicy()
+    }
+
+    @objc private func selectAudioVolume(_ sender: NSMenuItem) {
+        guard let level = sender.representedObject as? Float else { return }
+        defaults.set(level, forKey: "audioVolume")
+        audio.setVolume(level)
+        toast?.show("HDMI 音频音量：\(Int((level * 100).rounded()))%", duration: 1.4)
+    }
+
+    @objc private func selectAudioDevice(_ sender: NSMenuItem) {
+        guard !exitPending, !shuttingDown, let id = sender.representedObject as? String else { return }
+        updateAudioMutePolicy()
+        audio.selectDevice(uniqueID: id.isEmpty ? nil : id)
+    }
+
+    @objc private func togglePinnedToolbar() {
+        defaults.set(!pinnedToolbar, forKey: "pinnedToolbar")
+        updateQuickBarVisibility()
+    }
+
+    @objc private func toggleFocusBorder() {
+        defaults.set(!showsFocusBorder, forKey: "showsFocusBorder")
+        canvas?.showsFocusBorder = showsFocusBorder
+    }
+
+    @objc private func toggleWindowShadow() {
+        defaults.set(!showsShadow, forKey: "showsShadow")
+        applyWindowOptions()
+    }
+
+    @objc private func toggleShowLocalCursor() {
+        guard let canvas else { return }
+        canvas.showLocalCursor.toggle()
+        defaults.set(canvas.showLocalCursor, forKey: "showLocalCursor")
+    }
+
+    @objc private func toggleMenuBarIcon() {
+        defaults.set(!showsMenuBarIcon, forKey: "showsMenuBarIcon")
+        applyStatusItemPreference()
+    }
+
+    @objc private func copyDiagnostics() {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let commit = Bundle.main.infoDictionary?["NanoKVMGitCommit"] as? String ?? "dev"
+        let ledsText = keyboard.leds.map { "Num=\($0.numLock) Caps=\($0.capsLock) Scroll=\($0.scrollLock)" } ?? "unknown"
+        let measuredFPS = metrics.map { String(format: "%.1f", $0.fps) } ?? "—"
+        let lines = [
+            "NanoKVM PixelWindow \(version) (\(build)) [\(commit)]",
+            "Video: \(videoLine) | MeasuredFPS=\(measuredFPS) | ActiveID=\(video.activeDeviceUniqueID ?? "none")",
+            "Serial: \(keyboardLine) | Path=\(pairing.path(for: video) ?? "unpaired") | TargetUSB=\(keyboard.targetAttached) | LEDs=\(ledsText)",
+            "Audio: \(audioState.summary)",
+            "Mode: mapping=\(keyboardMappingMode.rawValue) viewOnly=\(viewOnlyMode) zoom=\(String(format: "%.2f", zoom)) fullScreen=\(isFullScreen) backgroundControl=\(defaults.bool(forKey: "backgroundControl"))"
+        ]
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(lines.joined(separator: "\n"), forType: .string)
+        toast?.show("已复制诊断信息到剪贴板", duration: 1.8)
+    }
+
+    // MARK: - Screenshot, Freeze Frame & Offline Vision OCR
+
+    private var currentSource: VideoSource? {
+        guard !exitPending, !shuttingDown, !switchingVideo, capture.liveSignal.whileLive(video, perform: {}) else { return nil }
+        return VideoSource(video)
+    }
+
+    private func invalidateScreen() {
+        screenSession.invalidate()
+        canvas?.endRegionSelection()
+        canvas?.setFrozenImage(nil)
+        toast?.dismiss()
+    }
+
+    private func withCurrentFrame(_ handle: @escaping (CGImage?) -> Void) {
+        guard let source = currentSource else { return }
+        if let image = screenSession.image {
+            handle(image)
+        } else {
+            capture.captureCurrentFrame { [weak self] image in
+                guard self?.currentSource == source else { return }
+                handle(image)
+            }
+        }
+    }
+
+    @objc private func toggleFreezeFrame() {
+        if frozen {
+            screenSession.resume()
+            canvas?.setFrozenImage(nil)
+            refresh()
+            toast?.show("已恢复实时画面", duration: 1.4)
+            return
+        }
+        guard let source = currentSource, let request = screenSession.beginFreeze(source) else { return }
+        requestFrame(request)
+    }
+
+    private func requestFrame(_ request: ScreenSession.FrameRequest) {
+        refresh() // Revoke forwarding before waiting for the next sample.
+        capture.captureCurrentFrame { [weak self] image in
+            guard let self, self.currentSource == request.source,
+                  self.screenSession.receive(image, for: request) else { return }
+            if let image {
+                if request.selection != nil {
+                    self.canvas?.beginRegionSelection(frozenImage: image)
+                } else {
+                    self.canvas?.setFrozenImage(image)
+                    self.toast?.show("画面已冻结（暂停转发），再次点击恢复", duration: 2.2)
+                }
+            } else {
+                self.toast?.show("未能获取画面，请确认视频流在线", duration: 2.0)
+            }
+            self.refresh()
+        }
+    }
+
+    @objc private func copyNativeScreenshot() {
+        guard let source = currentSource else { return }
+        let changeCount = NSPasteboard.general.changeCount
+        let handleImage: (CGImage?) -> Void = { [weak self] image in
+            guard let self else { return }
+            guard let image else {
+                self.toast?.show("未能抓取当前视频帧", duration: 2.0)
+                return
+            }
+            ScreenTools.copyImageToPasteboardAsync(image, shouldWrite: { [weak self] in
+                guard let self else { return false }
+                guard self.currentSource == source else { return false }
+                guard NSPasteboard.general.changeCount == changeCount else {
+                    self.toast?.show("剪贴板已更新，未覆盖")
+                    return false
+                }
+                return true
+            }) { [weak self] copied in
+                guard let self, !self.exitPending, !self.shuttingDown else { return }
+                if copied {
+                    self.toast?.show("已复制 \(image.width)×\(image.height) 原生截图到剪贴板", duration: 2.0)
+                } else {
+                    self.toast?.show("复制截图失败", duration: 2.0)
+                }
+            }
+        }
+        withCurrentFrame(handleImage)
+    }
+
+    @objc private func saveNativeScreenshot() {
+        guard video.isLive else { return }
+        let handleImage: (CGImage?) -> Void = { [weak self] image in
+            guard let self else { return }
+            guard let image else {
+                self.toast?.show("未能抓取当前视频帧", duration: 2.0)
+                return
+            }
+            ScreenTools.savePNGAsync(image) { [weak self] result in
+                guard let self, !self.exitPending, !self.shuttingDown else { return }
+                switch result {
+                case .success(let url):
+                    self.toast?.show("已保存截图：\(url.lastPathComponent)", duration: 3.5, actionTitle: "在 Finder 显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                case .failure(let error):
+                    self.toast?.show("保存截图失败：\(error.localizedDescription)", duration: 3.0)
+                }
+            }
+        }
+        withCurrentFrame(handleImage)
+    }
+
+    @objc private func openScreenshotsFolder() {
+        let dir = ScreenTools.screenshotsDirectory()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    private func newOCRRequest() -> ScreenSession.OCRRequest? {
+        guard canStartOCR, window?.attachedSheet == nil, let source = currentSource else { return nil }
+        toast?.dismiss()
+        return screenSession.beginOCR(source, changeCount: NSPasteboard.general.changeCount)
+    }
+
+    @objc private func beginRegionOCR() {
+        guard let canvas, let request = newOCRRequest() else { return }
+        let pending = screenSession.beginSelection(request)
+        refresh()
+        bringWindowToFront()
+        if let pending {
+            requestFrame(pending)
+        } else if selectingForOCR, let image = screenSession.image {
+            canvas.beginRegionSelection(frozenImage: image)
+        }
+    }
+
+    @objc private func runFullScreenOCR() {
+        guard let request = newOCRRequest() else { return }
+        toast?.show("正在识别整屏文字…", duration: 4.0)
+        withCurrentFrame { [weak self] image in
+            guard let self, self.acceptsOCR(request) else { return }
+            guard let image else {
+                self.toast?.show("未能获取画面用于识字", duration: 2.0)
+                return
+            }
+            self.performOCR(on: image, normalizedRect: nil, request: request)
+        }
+    }
+
+    private func completeOCRSelection(_ result: RegionSelectionResult) {
+        if result == .invalid {
+            _ = screenSession.endSelection(cancel: true)
+            canvas?.setFrozenImage(screenSession.image)
+            refresh()
+            toast?.show("所选区域未覆盖视频画面，未执行识字", duration: 2.0)
+            return
+        }
+        guard let (frame, request) = screenSession.endSelection(cancel: false) else { return }
+        canvas?.setFrozenImage(screenSession.image)
+        refresh()
+        guard acceptsOCR(request) else { return }
+        let normalizedRect: CGRect?
+        switch result {
+        case .fullFrame: normalizedRect = nil
+        case .region(let rect): normalizedRect = rect
+        case .invalid: return
+        }
+        toast?.show("正在识别所选文字…", duration: 4.0)
+        performOCR(on: frame.image, normalizedRect: normalizedRect, request: request)
+    }
+
+    private func cancelOCRSelection() {
+        guard selectingForOCR else { return }
+        _ = screenSession.endSelection(cancel: true)
+        canvas?.endRegionSelection()
+        canvas?.setFrozenImage(screenSession.image)
+        refresh()
+        toast?.show("已取消框选识字", duration: 1.2)
+    }
+
+    private func acceptsOCR(_ request: ScreenSession.OCRRequest) -> Bool {
+        screenSession.accepts(request, video: video, exiting: exitPending || shuttingDown) && currentSource == request.source
+    }
+
+    private func performOCR(on image: CGImage, normalizedRect: CGRect?, request: ScreenSession.OCRRequest) {
+        ScreenTools.recognizeText(in: image, normalizedCrop: normalizedRect) { [weak self] result in
+            guard let self, self.acceptsOCR(request) else { return }
+            switch result {
+            case .success(let text):
+                let view: () -> Void = { [weak self] in
+                    guard let self, self.acceptsOCR(request) else { return }
+                    self.showOCRPreview(text, request: request)
+                }
+                let copy = ScreenTools.copyOCR(text, to: .general, ifUnchanged: request.changeCount)
+                if copy == .copied {
+                    let singleLine = text.replacingOccurrences(of: "\n", with: " ")
+                    let preview = singleLine.count > 26 ? String(singleLine.prefix(26)) + "…" : singleLine
+                    self.toast?.show("OCR 已复制 \(text.count) 字：\(preview)", duration: 3.8,
+                                     actionTitle: "查看全文", action: view)
+                } else {
+                    let message = copy == .changed ? "OCR 识别完成（剪贴板已更新，未覆盖）" : "OCR 识别完成（无法写入剪贴板）"
+                    self.toast?.showOCRResult(message, view: view) { [weak self] in
+                        guard let self, self.acceptsOCR(request) else { return }
+                        let success = ScreenTools.copyOCR(text, to: .general) == .copied
+                        self.toast?.show(success ? "已复制 OCR 结果" : "无法写入剪贴板")
+                    }
+                }
+            case .failure(let error):
+                self.toast?.show(error.localizedDescription, duration: 2.4)
+            }
+        }
+    }
+
+    private func showOCRPreview(_ text: String, request: ScreenSession.OCRRequest) {
+        guard let window, !exitPending, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "OCR 识别结果"
+        alert.informativeText = "共 \(text.count) 个字符，你可以直接核对或再次复制："
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 180))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 456, height: 176))
+        tv.isEditable = true
+        tv.isRichText = false
+        tv.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        tv.string = text
+        scroll.documentView = tv
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: "复制结果")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            if response == .alertSecondButtonReturn, self?.acceptsOCR(request) == true {
+                _ = ScreenTools.copyOCR(tv.string, to: .general)
+            }
+        }
+    }
+
+    // MARK: - Quick Send Text & Smart Paste
+
+    private func handleSmartPaste(_ text: String?) {
+        guard let text, !text.isEmpty else {
+            transfer?.offerClipboard(text)
+            return
+        }
+        let summary = TextTyper.summarize(text)
+        if summary.isMultilineASCII && keyboard.ready && video.isLive {
+            presentQuickSendText(prefill: text)
+        } else {
+            transfer?.offerClipboard(text)
+        }
+    }
+
+    @objc private func openQuickSendText() {
+        presentQuickSendText()
+    }
+
+    @objc private func openQuickSendPassword() {
+        presentQuickSendText(mode: .password)
+    }
+
+    private func presentQuickSendText(mode: QuickSendTextPanel.Mode = .text, prefill: String = "") {
+        guard let window, let canvas, !exitPending, window.attachedSheet == nil, typing == nil else { return }
+        bringWindowToFront()
+        canvas.releaseInput()
+        let canType = video.isLive && !switchingVideo && pairing.matches(video, activePath: keyboard.activePath) &&
+            keyboard.ready && keyboard.targetAttached && !viewOnlyMode && screenSession.pause == nil
+        let canUSB = transfer?.canDrop == true
+        let captureGen = video.generation
+        let portGen = keyboard.generation
+        let target = targetSession
+        let panel = QuickSendTextPanel(mode: mode, initialText: prefill, canTypeDirect: canType, canSendUSB: canUSB) { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .cancelled:
+                break
+            case .sendViaUSB(let text, let legacy):
+                DispatchQueue.main.async {
+                    guard !self.exitPending, !self.shuttingDown else { return }
+                    let mode: ClipboardLineEndingMode = legacy ? .legacyWindowsCRLFWithBOM : .exactUTF8
+                    self.transfer?.sendClipboardText(text, mode: mode)
+                }
+            case .typeASCII(let text, let allowMultiline, let isSecret):
+                DispatchQueue.main.async {
+                    self.focusCanvas()
+                    self.whenReady { owner, current in
+                        guard current.generation == portGen, owner.video.generation == captureGen,
+                              owner.targetSession == target else {
+                            owner.message("连接已变化，未键入文本", "请确认被控机后重试。")
+                            return
+                        }
+                        owner.startTyping(text, allowMultiline: allowMultiline, isSecret: isSecret)
+                    }
+                }
+            }
+        }
+        window.beginSheet(panel) { [weak panel] _ in panel?.orderOut(nil) }
     }
 
     // Run only after menu tracking / sheet completion, on the originally selected device.
@@ -753,6 +1733,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         whenReady { controller, _ in
             // The combo already ends with a neutral report. A subsequent reset would discard it.
             controller.serial.sendSpecialCombo(combo)
+            controller.toast?.show("已发送 \(combo.title)", duration: 1.4)
         }
     }
 
@@ -791,30 +1772,37 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                         owner.message("连接已变化，未键入文本", "请确认被控机后重试。")
                         return
                     }
-                    owner.startTyping(text)
+                    owner.startTyping(text, allowMultiline: false)
                 }
             }
         }
     }
 
-    private func startTyping(_ text: String) {
+    private func startTyping(_ text: String, allowMultiline: Bool, isSecret: Bool = false) {
         guard typing == nil, canvas?.routesInput == true else { return }
-        typing = TextTypingProgress(confirmedCount: 0, totalCount: text.utf8.count, uncertainInFlight: false)
+        let total = allowMultiline ? TextTyper.summarize(text).normalizedByteCount : text.utf8.count
+        typingIsSecret = isSecret
+        typing = TextTypingProgress(confirmedCount: 0, totalCount: total, uncertainInFlight: false)
         refresh()
-        serial.startTypingASCII(text, onProgress: { [weak self] progress in
+        serial.startTypingASCII(text, allowMultiline: allowMultiline, onProgress: { [weak self] progress in
             guard let self, self.typing != nil else { return }
             self.typing = progress
             self.refresh()
         }, onComplete: { [weak self] result in
             guard let self else { return }
+            let wasSecret = self.typingIsSecret
             self.typing = nil
+            self.typingIsSecret = false
             self.cancelling = false
             self.refresh()
             let progress = result.progress
-            var detail = "已确认键入 \(progress.confirmedCount) / \(progress.totalCount) 个字符。"
-            if progress.uncertainInFlight { detail += "下一个字符可能已送达，请在被控机核对。" }
+            var detail = wasSecret
+                ? "密码键入已停止，请在被控机确认输入框状态。"
+                : "已确认键入 \(progress.confirmedCount) / \(progress.totalCount) 个字符。"
+            if !wasSecret && progress.uncertainInFlight { detail += "下一个字符可能已送达，请在被控机核对。" }
             switch result {
-            case .completed: break
+            case .completed:
+                self.toast?.show(wasSecret ? "已完成密码键入" : "已完成键入 \(progress.confirmedCount) 个字符", duration: 1.8)
             case .cancelled: self.message("已取消逐字键入", detail)
             case .failed(_, let reason): self.message("逐字键入中止", "\(detail)\n\(reason)")
             }
@@ -826,6 +1814,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         cancelling = true
         serial.cancelTyping()
     }
+
+    // MARK: - Termination
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === window && !exitPending { NSApp.terminate(nil) }
@@ -854,6 +1844,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             }
         }
         termination = attempt
+        if selectingForOCR { cancelOCRSelection() }
+        if frozen && screenSession.image == nil { screenSession.resume() }
+        (window?.attachedSheet as? QuickSendTextPanel)?.cancelOperation(nil)
         refresh()
         if let transfer, transfer.busy {
             // Once the underlying progress sheet closes, an outstanding close
@@ -875,7 +1868,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private func shutdown(_ attempt: TerminationAttempt) {
         guard !shuttingDown else { return }
         shuttingDown = true
+        invalidateScreen()
+        syncPresentationOptions()
         saveFrame()
+        audio.stop()
         capture.stop()
         serial.stopHotplugMonitor()
         serial.releaseAndClose(timeout: 0.35) { confirmed in

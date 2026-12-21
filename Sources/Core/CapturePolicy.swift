@@ -8,22 +8,38 @@ struct CaptureDeviceDescriptor: Equatable {
     let isVideo: Bool
 
     var isNanoKVM: Bool {
-        guard isExternal, isVideo, !uniqueID.isEmpty else { return false }
+        isExternal && isVideo && !uniqueID.isEmpty && NanoKVMHardware.matches(modelID)
+    }
+}
+
+enum NanoKVMHardware {
+    static func matches(_ modelID: String) -> Bool {
         // UVC reports decimal VendorID/ProductID. USB notation uses hex for BOTH
-        // fields, including the all-numeric PID 2131. Never match a partial ID.
-        let fields = modelID.lowercased().split { $0.isWhitespace || "_:=&;,".contains($0) }
+        // fields, including the all-numeric PID 2131. CoreAudio USB audio devices
+        // report "<ProductName>:<HexVID>:<HexPID>" (e.g. "USB3 Digital Audio:345F:2131").
+        // Never match a partial ID.
+        let lowered = modelID.lowercased()
+        let fields = lowered.split { $0.isWhitespace || "_:=&;,".contains($0) }
         func hexPair(_ vendor: Substring, _ product: Substring) -> Bool {
             (vendor == "345f" || vendor == "0x345f") && (product == "2131" || product == "0x2131")
         }
-        if fields.count == 2, modelID.contains(":") {
-            return hexPair(fields[0], fields[1])
-        }
         let vendors = fields.indices.filter { fields[$0] == "vendorid" || fields[$0] == "vid" }
         let products = fields.indices.filter { fields[$0] == "productid" || fields[$0] == "pid" }
-        guard vendors.count == 1, products.count == 1,
-              vendors[0] + 1 < fields.count, products[0] + 1 < fields.count else { return false }
-        let vendor = fields[vendors[0] + 1], product = fields[products[0] + 1]
-        return (vendor == "13407" && product == "8497") || hexPair(vendor, product)
+        if !vendors.isEmpty || !products.isEmpty {
+            guard vendors.count == 1, products.count == 1,
+                  vendors[0] + 1 < fields.count, products[0] + 1 < fields.count else { return false }
+            let vendor = fields[vendors[0] + 1], product = fields[products[0] + 1]
+            return (vendor == "13407" && product == "8497") || hexPair(vendor, product)
+        }
+        let colonParts = lowered.split(separator: ":", omittingEmptySubsequences: false)
+        if colonParts.count >= 2 {
+            let vid = colonParts[colonParts.count - 2]
+            let pid = colonParts[colonParts.count - 1]
+            if !vid.contains(where: \.isWhitespace), !pid.contains(where: \.isWhitespace) {
+                return hexPair(vid, pid)
+            }
+        }
+        return false
     }
 }
 
@@ -84,6 +100,65 @@ enum CapturePolicy {
             $0.minFrameDurationSeconds.isFinite && $0.minFrameDurationSeconds > 0 &&
             $0.maxFrameRate.isFinite && $0.maxFrameRate > 0
         }.min { rank($0) < rank($1) }
+    }
+}
+
+struct CaptureMetrics: Equatable {
+    let width: Int
+    let height: Int
+    let fps: Double
+    let negotiatedFPS: Double
+    let fourCC: String
+
+    init(width: Int, height: Int, fps: Double, negotiatedFPS: Double = 0, fourCC: String) {
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.negotiatedFPS = negotiatedFPS
+        self.fourCC = fourCC
+    }
+
+    var displayRateText: String {
+        if negotiatedFPS >= 1 { return "\(Int(negotiatedFPS.rounded())) Hz" }
+        if fps >= 1 { return "\(Int(fps.rounded())) fps" }
+        return "—"
+    }
+
+    var summary: String {
+        let codec = fourCC.isEmpty ? "" : " · \(fourCC.uppercased())"
+        return "\(width)×\(height) · \(displayRateText)\(codec)"
+    }
+}
+
+/// Sliding-window frame rate estimator using monotonic nanosecond timestamps.
+struct FrameRateTracker: Equatable {
+    private var timestamps: [UInt64] = []
+    private let windowNs: UInt64 = 1_000_000_000
+
+    mutating func reset() {
+        timestamps.removeAll(keepingCapacity: true)
+    }
+
+    @discardableResult
+    mutating func record(at now: UInt64) -> Double {
+        if let last = timestamps.last, now < last {
+            timestamps.removeAll(keepingCapacity: true)
+        }
+        timestamps.append(now)
+        let cutoff = now > windowNs ? now - windowNs : 0
+        while timestamps.count > 2 && timestamps[0] < cutoff {
+            timestamps.removeFirst()
+        }
+        return currentFPS
+    }
+
+    var currentFPS: Double {
+        guard timestamps.count >= 2, let first = timestamps.first, let last = timestamps.last, last > first else {
+            return 0
+        }
+        let elapsedSeconds = Double(last - first) / 1_000_000_000.0
+        guard elapsedSeconds > 0 else { return 0 }
+        return Double(timestamps.count - 1) / elapsedSeconds
     }
 }
 
