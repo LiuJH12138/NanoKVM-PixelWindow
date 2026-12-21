@@ -21,7 +21,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg">Download v1.3.0 Universal DMG</a></strong>
+  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg">Download v1.4.0 Universal DMG</a></strong>
   &nbsp;·&nbsp; <a href="#key-features">Features</a>
   &nbsp;·&nbsp; <a href="#quick-start">Quick Start</a>
   &nbsp;·&nbsp; <a href="#gestures--shortcuts">Shortcuts</a>
@@ -32,13 +32,13 @@
 
 </div>
 
-> [!NOTE]
-> The `main` branch is currently the **v1.4.0 preview**, introducing **native 60 Hz `YUVS` capture, a frosted Option-held floating HUD, offline macOS Vision OCR, isolated masked password typing, Mac-friendly keymaps, and VID/PID-locked HDMI USB audio monitoring**. Try it immediately by [building from source](#build-from-source), or grab the [v1.3.0 Universal DMG][dmg].
+> [!TIP]
+> **v1.4.0 is now live** — featuring **native 60 Hz `YUVS` capture, a frosted Option-held floating HUD, offline macOS Vision OCR, isolated masked password typing, Mac-friendly keymaps, and VID/PID-locked HDMI USB audio monitoring**. Grab the [v1.4.0 Universal DMG][dmg] directly.
 
 <p align="center">
-  <img src="Assets/WindowGestures.webp" width="100%" alt="Borderless NanoKVM PixelWindow moving across a Mac desktop, resizing proportionally, and snapping back to 1:1 native pixels" />
+  <img src="Assets/Demo-v1.4.gif" width="100%" alt="NanoKVM PixelWindow v1.4.0 interactive showcase: borderless move and 1:1 snap, Option frosted HUD, offline Vision OCR marquee copy, and 2.0x local zoom" />
   <br />
-  <sub><em>Hold <kbd>Option</kbd> to drag, resize any edge with automatic 100% 1:1 snap, or double-click any edge to restore native pixels.</em></sub>
+  <sub><em>v1.4.0 showcase: borderless drag & 1:1 snap → hold <kbd>Option</kbd> for 60 Hz floating HUD → offline Vision OCR capture → <kbd>⌥</kbd> + scroll 2.0× zoom.</em></sub>
 </p>
 
 ---
@@ -107,8 +107,8 @@
 
 ### 2. Install
 
-- **Stable DMG**: [Download v1.3.0 Universal DMG][dmg] and drag **NanoKVM 原生窗口** into `/Applications` ([Release notes & SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.3.0)).
-- **Latest v1.4.0 Preview**: Build directly from `main` in one command under [Build from Source](#build-from-source).
+- **Universal DMG (Recommended)**: [Download v1.4.0 Universal DMG][dmg] and drag **NanoKVM 原生窗口** into `/Applications` ([Release notes & SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.4.0)).
+- **Build from Source**: Run one command under [Build from Source](#build-from-source) to test and compile locally.
 
 > [!TIP]
 > The app is currently ad-hoc signed locally (not Apple notarized). If macOS blocks the first launch, verify the source and follow [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445).
@@ -225,4 +225,4 @@ Verified on Intel Mac + 4K display + Windows laptop + Sipeed NanoKVM-USB Standar
   <sub>If NanoKVM PixelWindow makes your dual-machine desk feel effortless, consider leaving a <strong>Star</strong>!</sub>
 </p>
 
-[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg
+[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg

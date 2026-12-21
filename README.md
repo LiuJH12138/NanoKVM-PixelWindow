@@ -21,7 +21,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg">下载 v1.3.0 通用 DMG</a></strong>
+  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg">下载 v1.4.0 通用 DMG</a></strong>
   &nbsp;·&nbsp; <a href="#核心特性">核心特性</a>
   &nbsp;·&nbsp; <a href="#快速上手">硬件接线</a>
   &nbsp;·&nbsp; <a href="#操控与快捷键速查">操控速查</a>
@@ -32,13 +32,13 @@
 
 </div>
 
-> [!NOTE]
-> 当前 `main` 分支为 **v1.4.0 预览版**，已完整升级 **60 Hz `YUVS` 无损低延迟采集、Option 毛玻璃悬浮快捷条、离线 Vision OCR、独立掩码密码直输、Mac 办公顺手键位与 HDMI USB 音频监听**。想体验最新特性可直接[从源码构建](#在-mac-上构建与运行)，或下载 [v1.3.0 稳定安装包][dmg]。
+> [!TIP]
+> **v1.4.0 正式版已发布** — 全新带来 **60 Hz `YUVS` 无损低延迟采集、Option 毛玻璃悬浮快捷条、离线 Vision OCR、独立掩码密码直输、Mac 办公顺手键位与 HDMI USB 音频监听**。直接下载 [v1.4.0 通用 DMG][dmg] 即可使用。
 
 <p align="center">
-  <img src="Assets/WindowGestures.webp" width="100%" alt="Mac 桌面上的被控端窗口从左下移到右上，随后等比放大，最后恢复原生大小" />
+  <img src="Assets/Demo-v1.4.gif" width="100%" alt="NanoKVM PixelWindow v1.4.0 完整演示：无边框拖动与 1:1 磁吸缩放、Option 毛玻璃悬浮快捷条、离线 Vision OCR 框选识字复制，以及 2.0× 局部放大" />
   <br />
-  <sub><em>按住 <kbd>Option</kbd> 拖动窗口，拖拽边角等比缩放并自动磁吸至 1:1 原生像素，双击边角一键复原。</em></sub>
+  <sub><em>v1.4.0 实景流程：无边框拖拽与 1:1 磁吸缩放 → 按住 <kbd>Option</kbd> 唤出 60 Hz 悬浮快捷条 → 离线 Vision OCR 框选复制 → <kbd>⌥</kbd> + 滚轮 2.0× 局部放大。</em></sub>
 </p>
 
 ---
@@ -107,8 +107,8 @@
 
 ### 2. 安装应用
 
-- **直接安装（稳定版）**：[下载 v1.3.0 通用 DMG][dmg]，将「NanoKVM 原生窗口」拖入「应用程序」目录（[版本说明与 SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.3.0)）。
-- **体验 v1.4.0 最新特性**：按下方[在 Mac 上构建与运行](#在-mac-上构建与运行)一条命令即可完成测试与本地构建。
+- **直接安装（推荐）**：[下载 v1.4.0 通用 DMG][dmg]，将「NanoKVM 原生窗口」拖入「应用程序」目录（[版本说明与 SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.4.0)）。
+- **从源码构建**：按下方[在 Mac 上构建与运行](#在-mac-上构建与运行)一条命令即可完成测试与本地构建。
 
 > [!TIP]
 > 当前安装包采用本地临时签名（未经 Apple 公证）。首次打开如遇安全拦截，请确认来源后按 [Apple 首次打开说明](https://support.apple.com/zh-cn/102445) 放行。
@@ -266,4 +266,4 @@ NanoKVM-PixelWindow/
   <sub>如果 NanoKVM PixelWindow 让你的双机桌面更顺手，欢迎点一颗 <strong>Star</strong> 支持！</sub>
 </p>
 
-[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.3.0/NanoKVM-PixelWindow-1.3.0-macOS-universal.dmg
+[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg
