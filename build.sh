@@ -91,15 +91,29 @@ compile() {
         Sources/Core/*.swift Sources/Mac/*.swift Sources/App/main.swift -o "$2"
 }
 
+compile_cli() {
+    arch=$1
+    xcrun swiftc -O -swift-version 5 -warnings-as-errors -target "${arch}-apple-macosx${min}" \
+        Sources/Core/InputState.swift Sources/Core/SerialCodec.swift Sources/Core/TextTyper.swift \
+        Sources/Core/AutomationProtocol.swift Sources/CLI/main.swift -o "$2"
+}
+
 executable="$contents/MacOS/NanoKVMPixelWindow"
+cli_executable="$contents/MacOS/nanokvm-ctl"
 if [ "$universal" = true ]; then
     compile arm64 "$stage/arm64"
     compile x86_64 "$stage/x86_64"
     xcrun lipo -create "$stage/arm64" "$stage/x86_64" -output "$executable"
     xcrun lipo "$executable" -verify_arch arm64 x86_64
+    compile_cli arm64 "$stage/cli-arm64"
+    compile_cli x86_64 "$stage/cli-x86_64"
+    xcrun lipo -create "$stage/cli-arm64" "$stage/cli-x86_64" -output "$cli_executable"
+    xcrun lipo "$cli_executable" -verify_arch arm64 x86_64
 else
     compile "$(uname -m)" "$executable"
+    compile_cli "$(uname -m)" "$cli_executable"
 fi
+codesign --force --sign - "$cli_executable"
 codesign --force --sign - "$staged_bundle"
 codesign --verify --strict --all-architectures --verbose=2 "$staged_bundle"
 

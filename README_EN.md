@@ -21,7 +21,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg">Download v1.4.0 Universal DMG</a></strong>
+  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.1/NanoKVM-PixelWindow-1.4.1-macOS-universal.dmg">Download v1.4.1 Universal DMG</a></strong>
   &nbsp;·&nbsp; <a href="#key-features">Features</a>
   &nbsp;·&nbsp; <a href="#quick-start">Quick Start</a>
   &nbsp;·&nbsp; <a href="#gestures--shortcuts">Shortcuts</a>
@@ -33,7 +33,7 @@
 </div>
 
 > [!TIP]
-> **v1.4.0 is now live** — featuring **native 60 Hz `YUVS` capture, a frosted Option-held floating HUD, offline macOS Vision OCR, isolated masked password typing, Mac-friendly keymaps, and VID/PID-locked HDMI USB audio monitoring**. Grab the [v1.4.0 Universal DMG][dmg] directly.
+> **v1.4.1 is now live** — adding a **zero-interrupt local CLI (`nanokvm-ctl`)** over an owner-only `0600` Unix socket (zero focus steal, zero modals, zero clipboard touch) and fixing background non-activating click Start-menu triggers, background typing self-cancellation, and back-to-back key-chord queue flushes. Grab the [v1.4.1 Universal DMG][dmg] directly.
 
 <p align="center">
   <img src="Assets/Demo-v1.4.gif" width="100%" alt="NanoKVM PixelWindow v1.4.0 interactive showcase: borderless move and 1:1 snap, Option frosted HUD, offline Vision OCR marquee copy, and 2.0x local zoom" />
@@ -107,7 +107,7 @@
 
 ### 2. Install
 
-- **Universal DMG (Recommended)**: [Download v1.4.0 Universal DMG][dmg] and drag **NanoKVM 原生窗口** into `/Applications` ([Release notes & SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.4.0)).
+- **Universal DMG (Recommended)**: [Download v1.4.1 Universal DMG][dmg] and drag **NanoKVM 原生窗口** into `/Applications` ([Release notes & SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.4.1)).
 - **Build from Source**: Run one command under [Build from Source](#build-from-source) to test and compile locally.
 
 > [!TIP]
@@ -181,6 +181,25 @@ Written in pure **Swift** using native Apple frameworks (`AppKit`, `AVFoundation
 ```
 
 <details>
+<summary><strong>Zero-Interrupt Local Automation CLI (<code>nanokvm-ctl</code>)</strong></summary>
+
+Bundled inside `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`, talking over a strictly owner-only (`0700` dir, `0600` socket, `getpeereid` UID check) local Unix domain socket — zero foreground focus steal, zero modal alerts, zero clipboard mutation:
+
+```sh
+CTL="/Applications/NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl"
+
+"$CTL" status                                                   # Live JSON telemetry & frontmost app
+printf '%s' 'C:\Temp\a=1+2' | "$CTL" type-text --wait --stdin   # Single/multiline ASCII typing (--multiline)
+"$CTL" press-key a --modifiers ctrl                             # Direct USB HID key chord (including equal)
+"$CTL" send-combo win-d                                         # All 12 built-in special key combos
+"$CTL" ocr --region 0.0,0.05,0.6,0.4                            # Offline Vision OCR straight to JSON stdout
+"$CTL" screenshot --out /tmp/kvm.png                            # 1:1 lossless raw frame PNG to file
+"$CTL" set --freeze on --view-only off --zoom 1.0               # Silent state & view toggles
+```
+
+</details>
+
+<details>
 <summary><strong>Project Architecture & Automated Verification</strong></summary>
 
 - `Sources/Core/` — Pure, side-effect-free Swift state machines (`CapturePolicy`, `InputState`, `SerialCodec`, `SerialMachine`, `Geometry`, `ScreenSession`, `AudioPolicy`, `BatchPolicy`, `TextTyper`) verified offline without hardware.
@@ -225,4 +244,4 @@ Verified on Intel Mac + 4K display + Windows laptop + Sipeed NanoKVM-USB Standar
   <sub>If NanoKVM PixelWindow makes your dual-machine desk feel effortless, consider leaving a <strong>Star</strong>!</sub>
 </p>
 
-[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg
+[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.1/NanoKVM-PixelWindow-1.4.1-macOS-universal.dmg

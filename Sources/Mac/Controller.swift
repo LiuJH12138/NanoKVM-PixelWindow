@@ -256,6 +256,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var targetSession: UInt64 = 0
     private var typing: TextTypingProgress?
     private var typingIsSecret = false
+    private var typingSilent = false
+    private var typingJobId: String?
+    private var typingCompletionWaiter: ((TextTypingResult) -> Void)?
+    private var lastTypingStatus: AutomationTypingStatus?
+    private var automationServer: AutomationServer?
     private var cancelling = false
     private var pixels = CGSize(width: 1920, height: 1080)
     private var zoom: CGFloat = 1
@@ -322,6 +327,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         center.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         center.addObserver(self, selector: #selector(menuEnded(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
+        #if !PIXELWINDOW_TEST_RUNNER
+        let server = AutomationServer { [weak self] request, reply in
+            guard let self else {
+                reply(AutomationResponse(ok: false, error: "应用已退出。"))
+                return
+            }
+            self.handleAutomationRequest(request, reply: reply)
+        }
+        if server.start() { automationServer = server }
+        #endif
         createWindowIfPossible()
     }
 
@@ -631,7 +646,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     func windowDidResignKey(_ notification: Notification) {
         canvas?.cancelAdjustment()
         syncPresentationOptions()
-        if defaults.bool(forKey: "backgroundControl") { canvas?.releaseInput() }
+        if defaults.bool(forKey: "backgroundControl") {
+            if typing != nil { canvas?.resetLocalModifiersOnly() }
+            else { canvas?.releaseInput() }
+        }
         updateAudioMutePolicy()
         refresh()
     }
@@ -655,7 +673,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     func applicationDidResignActive(_ notification: Notification) {
         canvas?.cancelAdjustment()
         syncPresentationOptions()
-        if defaults.bool(forKey: "backgroundControl") { canvas?.releaseInput() }
+        if defaults.bool(forKey: "backgroundControl") {
+            if typing != nil { canvas?.resetLocalModifiersOnly() }
+            else { canvas?.releaseInput() }
+        }
         updateAudioMutePolicy()
         refresh()
     }
@@ -1750,18 +1771,25 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         whenReady { controller, connection in
             guard let window = controller.window else { return }
             guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
-                controller.message("剪贴板没有文本", "请先在 Mac 上复制单行英文文本。")
+                controller.message("剪贴板没有文本", "请先在 Mac 上复制英文 ASCII 文本。")
                 return
             }
-            if let issue = TextTyper.validate(text) {
+            let summary = TextTyper.summarize(text)
+            let allowMultiline = summary.isMultilineASCII && !summary.isSingleLineASCII
+            if let issue = TextTyper.validate(text, allowMultiline: allowMultiline) {
                 controller.message("无法逐字键入", issue.localizedDescription)
                 return
             }
             let generation = controller.video.generation
             let target = controller.targetSession
             let alert = NSAlert()
-            alert.messageText = "向被控机逐字键入 \(text.utf8.count) 个字符？"
-            alert.informativeText = "请确认被控机的输入位置、英文输入法和美式键盘布局。键入时可按 Esc 取消。"
+            if allowMultiline {
+                alert.messageText = "向被控机逐字键入 \(summary.normalizedByteCount) 个字符（含 \(summary.enterCount) 次 Enter、\(summary.tabCount) 次 Tab）？"
+                alert.informativeText = "文本包含换行或制表符，确认后将按实际 Enter / Tab 键送入被控机。请确认输入位置、英文输入法和美式键盘布局；键入时可按 Esc 取消。"
+            } else {
+                alert.messageText = "向被控机逐字键入 \(text.utf8.count) 个字符？"
+                alert.informativeText = "请确认被控机的输入位置、英文输入法和美式键盘布局。键入时可按 Esc 取消。"
+            }
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "开始键入")
             alert.beginSheetModal(for: window) { [weak controller] response in
@@ -1772,47 +1800,460 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                         owner.message("连接已变化，未键入文本", "请确认被控机后重试。")
                         return
                     }
-                    owner.startTyping(text, allowMultiline: false)
+                    owner.startTyping(text, allowMultiline: allowMultiline)
                 }
             }
         }
     }
 
-    private func startTyping(_ text: String, allowMultiline: Bool, isSecret: Bool = false) {
-        guard typing == nil, canvas?.routesInput == true else { return }
+    @discardableResult
+    private func startTyping(_ text: String, allowMultiline: Bool, isSecret: Bool = false,
+                             silentCompletion: Bool = false,
+                             onResult: ((TextTypingResult) -> Void)? = nil) -> String? {
+        guard typing == nil, canvas?.routesInput == true else { return nil }
         let total = allowMultiline ? TextTyper.summarize(text).normalizedByteCount : text.utf8.count
+        let jobId = UUID().uuidString.lowercased()
         typingIsSecret = isSecret
+        typingSilent = silentCompletion
+        typingJobId = jobId
+        typingCompletionWaiter = onResult
         typing = TextTypingProgress(confirmedCount: 0, totalCount: total, uncertainInFlight: false)
+        lastTypingStatus = AutomationTypingStatus(
+            active: true, jobId: jobId, state: "running",
+            confirmedCount: 0, totalCount: total, uncertainInFlight: false,
+            isSecret: isSecret, error: nil
+        )
         refresh()
         serial.startTypingASCII(text, allowMultiline: allowMultiline, onProgress: { [weak self] progress in
             guard let self, self.typing != nil else { return }
             self.typing = progress
+            self.lastTypingStatus = AutomationTypingStatus(
+                active: true, jobId: self.typingJobId, state: "running",
+                confirmedCount: progress.confirmedCount, totalCount: progress.totalCount,
+                uncertainInFlight: progress.uncertainInFlight, isSecret: self.typingIsSecret, error: nil
+            )
             self.refresh()
         }, onComplete: { [weak self] result in
             guard let self else { return }
             let wasSecret = self.typingIsSecret
+            let wasSilent = self.typingSilent
+            let finishedJobId = self.typingJobId
+            let waiter = self.typingCompletionWaiter
             self.typing = nil
             self.typingIsSecret = false
+            self.typingSilent = false
+            self.typingJobId = nil
+            self.typingCompletionWaiter = nil
             self.cancelling = false
-            self.refresh()
             let progress = result.progress
-            var detail = wasSecret
-                ? "密码键入已停止，请在被控机确认输入框状态。"
-                : "已确认键入 \(progress.confirmedCount) / \(progress.totalCount) 个字符。"
-            if !wasSecret && progress.uncertainInFlight { detail += "下一个字符可能已送达，请在被控机核对。" }
+            let stateName: String
+            let errText: String?
             switch result {
             case .completed:
-                self.toast?.show(wasSecret ? "已完成密码键入" : "已完成键入 \(progress.confirmedCount) 个字符", duration: 1.8)
-            case .cancelled: self.message("已取消逐字键入", detail)
-            case .failed(_, let reason): self.message("逐字键入中止", "\(detail)\n\(reason)")
+                stateName = "completed"
+                errText = nil
+            case .cancelled:
+                stateName = "cancelled"
+                errText = "已取消逐字键入。"
+            case .failed(_, let reason):
+                stateName = "failed"
+                errText = reason
+            }
+            self.lastTypingStatus = AutomationTypingStatus(
+                active: false, jobId: finishedJobId, state: stateName,
+                confirmedCount: progress.confirmedCount, totalCount: progress.totalCount,
+                uncertainInFlight: progress.uncertainInFlight, isSecret: wasSecret, error: errText
+            )
+            self.refresh()
+            waiter?(result)
+            if !wasSilent {
+                var detail = wasSecret
+                    ? "密码键入已停止，请在被控机确认输入框状态。"
+                    : "已确认键入 \(progress.confirmedCount) / \(progress.totalCount) 个字符。"
+                if !wasSecret && progress.uncertainInFlight { detail += "下一个字符可能已送达，请在被控机核对。" }
+                switch result {
+                case .completed:
+                    self.toast?.show(wasSecret ? "已完成密码键入" : "已完成键入 \(progress.confirmedCount) 个字符", duration: 1.8)
+                case .cancelled: self.message("已取消逐字键入", detail)
+                case .failed(_, let reason): self.message("逐字键入中止", "\(detail)\n\(reason)")
+                }
             }
         })
+        return jobId
     }
 
     @objc fileprivate func cancelTyping() {
         guard typing != nil, !cancelling else { return }
         cancelling = true
         serial.cancelTyping()
+    }
+
+    // MARK: - Local Zero-Interrupt Automation Server
+
+    private func currentFrontmostApp() -> AutomationFrontmostApp {
+        let app = NSWorkspace.shared.frontmostApplication
+        return AutomationFrontmostApp(bundleId: app?.bundleIdentifier, name: app?.localizedName)
+    }
+
+    private func currentTypingSnapshot() -> AutomationTypingStatus {
+        if let typing {
+            return AutomationTypingStatus(
+                active: true, jobId: typingJobId, state: cancelling ? "cancelling" : "running",
+                confirmedCount: typing.confirmedCount, totalCount: typing.totalCount,
+                uncertainInFlight: typing.uncertainInFlight, isSecret: typingIsSecret, error: nil
+            )
+        }
+        if let lastTypingStatus { return lastTypingStatus }
+        return AutomationTypingStatus(
+            active: false, jobId: nil, state: "idle",
+            confirmedCount: 0, totalCount: 0, uncertainInFlight: false,
+            isSecret: false, error: nil
+        )
+    }
+
+    private func buildStatusResponse(ok: Bool = true, error: String? = nil) -> AutomationResponse {
+        let info = Bundle.main.infoDictionary
+        let routing: String
+        if let window, let canvas {
+            routing = route(window: window, canvas: canvas).statusSummary
+        } else {
+            routing = "窗口未初始化"
+        }
+        var res = AutomationResponse(ok: ok, error: error)
+        res.version = info?["CFBundleShortVersionString"] as? String
+        res.build = info?["CFBundleVersion"] as? String
+        res.commit = info?["NanoKVMGitCommit"] as? String
+        res.routingState = routing
+        res.videoLive = video.isLive
+        res.videoWidth = Int(pixels.width)
+        res.videoHeight = Int(pixels.height)
+        res.videoMetrics = metrics?.summary
+        res.serialPhase = "\(keyboard.phase)"
+        res.serialPath = pairing.path(for: video) ?? keyboard.activePath
+        res.targetAttached = keyboard.targetAttached
+        res.capsLock = keyboard.leds?.capsLock
+        res.numLock = keyboard.leds?.numLock
+        res.backgroundControl = defaults.bool(forKey: "backgroundControl")
+        res.viewOnly = viewOnlyMode
+        res.frozen = frozen
+        res.magnification = Double(canvas?.magnificationScale ?? 1.0)
+        res.mappingMode = keyboardMappingMode.rawValue
+        res.suppressedBackgroundWinClicks = canvas?.suppressedBackgroundWinClickCount ?? 0
+        res.suppressedBackgroundSoloWinTaps = canvas?.suppressedSoloCommandTapCount ?? 0
+        res.frontmostApp = currentFrontmostApp()
+        res.typing = currentTypingSnapshot()
+        return res
+    }
+
+    /// Automation entry point for `nanokvm-ctl`. Never activates the app,
+    /// never opens sheets/menus, and never touches the user's clipboard.
+    func handleAutomationRequest(_ request: AutomationRequest, reply: @escaping @Sendable (AutomationResponse) -> Void) {
+        guard !exitPending, !shuttingDown else {
+            reply(AutomationResponse(ok: false, error: "NanoKVM 正在退出。"))
+            return
+        }
+        let frontBefore = currentFrontmostApp()
+        switch request.command {
+        case "status":
+            reply(buildStatusResponse())
+
+        case "cancel-typing":
+            if typing == nil {
+                var res = buildStatusResponse(ok: true)
+                res.frontmostAppBefore = frontBefore
+                res.frontmostAppAfter = currentFrontmostApp()
+                reply(res)
+                return
+            }
+            cancelTyping()
+            var res = buildStatusResponse(ok: true)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = currentFrontmostApp()
+            reply(res)
+
+        case "type-text", "type-secret":
+            guard let text = request.text, !text.isEmpty else {
+                reply(AutomationResponse(ok: false, error: "文本不能为空。"))
+                return
+            }
+            guard typing == nil else {
+                reply(buildStatusResponse(ok: false, error: "已有文本正在键入，请先等待完成或调用 cancel-typing。"))
+                return
+            }
+            refresh()
+            guard let canvas, canvas.routesInput else {
+                reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
+                return
+            }
+            let isSecret = request.command == "type-secret" || request.isSecret == true
+            let allowMultiline = isSecret ? false : (request.allowMultiline == true)
+            if let issue = TextTyper.validate(text, leds: keyboard.leds, allowMultiline: allowMultiline) {
+                reply(buildStatusResponse(ok: false, error: issue.localizedDescription))
+                return
+            }
+            let wait = request.wait == true
+            let startTime = DispatchTime.now().uptimeNanoseconds
+            var didReply = false
+            var timeoutWork: DispatchWorkItem?
+            let finishWait: @MainActor (TextTypingResult?) -> Void = { [weak self] result in
+                guard !didReply else { return }
+                didReply = true
+                timeoutWork?.cancel()
+                timeoutWork = nil
+                guard let self else {
+                    reply(AutomationResponse(ok: false, error: "应用已退出。"))
+                    return
+                }
+                let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                if let result {
+                    let ok: Bool
+                    let err: String?
+                    switch result {
+                    case .completed: ok = true; err = nil
+                    case .cancelled: ok = false; err = "逐字键入已取消。"
+                    case .failed(_, let reason): ok = false; err = reason
+                    }
+                    var res = self.buildStatusResponse(ok: ok, error: err)
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                } else {
+                    var res = self.buildStatusResponse(ok: false, error: "等待键入超时，任务仍在后台运行（可查 status 或 cancel-typing）。")
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                }
+            }
+            guard startTyping(text, allowMultiline: allowMultiline, isSecret: isSecret, silentCompletion: true,
+                              onResult: wait ? { result in finishWait(result) } : nil) != nil else {
+                reply(buildStatusResponse(ok: false, error: "无法启动逐字键入。"))
+                return
+            }
+            if wait {
+                let sec = max(1.0, min(600.0, request.timeoutSeconds ?? 120.0))
+                let work = DispatchWorkItem { finishWait(nil) }
+                timeoutWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + sec, execute: work)
+            } else {
+                var res = buildStatusResponse(ok: true)
+                res.frontmostAppBefore = frontBefore
+                res.frontmostAppAfter = currentFrontmostApp()
+                reply(res)
+            }
+
+        case "send-combo":
+            guard let name = request.combo, let combo = AutomationProtocol.specialCombo(named: name) else {
+                reply(AutomationResponse(ok: false, error: "不支持的组合键：\(request.combo ?? "")"))
+                return
+            }
+            refresh()
+            guard let canvas, canvas.routesInput else {
+                reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
+                return
+            }
+            serial.sendSpecialCombo(combo)
+            var res = buildStatusResponse(ok: true)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = currentFrontmostApp()
+            reply(res)
+
+        case "press-key":
+            guard let key = request.key,
+                  let reports = AutomationProtocol.buildKeyChordReports(key: key, modifiers: request.modifiers ?? []) else {
+                reply(AutomationResponse(ok: false, error: "无效的键名或修饰键：\(request.key ?? "")"))
+                return
+            }
+            refresh()
+            guard let canvas, canvas.routesInput else {
+                reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
+                return
+            }
+            serial.sendKeyReports(reports)
+            var res = buildStatusResponse(ok: true)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = currentFrontmostApp()
+            reply(res)
+
+        case "ocr":
+            guard let source = currentSource else {
+                reply(buildStatusResponse(ok: false, error: "视频画面离线，无法执行 OCR。"))
+                return
+            }
+            let cropRect: CGRect?
+            if let region = request.region {
+                guard let rect = region.cgRect else {
+                    reply(AutomationResponse(ok: false, error: "无效的归一化区域。"))
+                    return
+                }
+                cropRect = rect
+            } else {
+                cropRect = nil
+            }
+            let runOCR: (CGImage?) -> Void = { [weak self] image in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                guard let image else { reply(self.buildStatusResponse(ok: false, error: "未能抓取当前视频帧。")); return }
+                ScreenTools.recognizeText(in: image, normalizedCrop: cropRect) { [weak self] result in
+                    guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                    switch result {
+                    case .success(let text):
+                        var res = self.buildStatusResponse(ok: true)
+                        res.text = text
+                        res.lines = text.components(separatedBy: "\n")
+                        res.videoWidth = image.width
+                        res.videoHeight = image.height
+                        res.frontmostAppBefore = frontBefore
+                        res.frontmostAppAfter = self.currentFrontmostApp()
+                        reply(res)
+                    case .failure(let error):
+                        var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
+                        res.frontmostAppBefore = frontBefore
+                        res.frontmostAppAfter = self.currentFrontmostApp()
+                        reply(res)
+                    }
+                }
+            }
+            if let image = screenSession.image {
+                runOCR(image)
+            } else {
+                capture.captureCurrentFrame { [weak self] image in
+                    guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                    guard self.currentSource == source else {
+                        reply(self.buildStatusResponse(ok: false, error: "视频设备已变更，已放弃旧帧。"))
+                        return
+                    }
+                    runOCR(image)
+                }
+            }
+
+        case "screenshot":
+            guard let outPath = request.outputPath, !outPath.isEmpty else {
+                reply(AutomationResponse(ok: false, error: "缺少输出路径 --out。"))
+                return
+            }
+            guard let source = currentSource else {
+                reply(buildStatusResponse(ok: false, error: "视频画面离线，无法截图。"))
+                return
+            }
+            let outURL = URL(fileURLWithPath: outPath)
+            let saveImage: (CGImage?) -> Void = { [weak self] image in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                guard let image else { reply(self.buildStatusResponse(ok: false, error: "未能抓取当前视频帧。")); return }
+                ScreenTools.savePNGAsync(image, toExactURL: outURL) { [weak self] result in
+                    guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                    switch result {
+                    case .success(let saved):
+                        var res = self.buildStatusResponse(ok: true)
+                        res.outputPath = saved.path
+                        res.videoWidth = image.width
+                        res.videoHeight = image.height
+                        res.frontmostAppBefore = frontBefore
+                        res.frontmostAppAfter = self.currentFrontmostApp()
+                        reply(res)
+                    case .failure(let error):
+                        var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
+                        res.frontmostAppBefore = frontBefore
+                        res.frontmostAppAfter = self.currentFrontmostApp()
+                        reply(res)
+                    }
+                }
+            }
+            if let image = screenSession.image {
+                saveImage(image)
+            } else {
+                capture.captureCurrentFrame { [weak self] image in
+                    guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                    guard self.currentSource == source else {
+                        reply(self.buildStatusResponse(ok: false, error: "视频设备已变更，已放弃旧帧。"))
+                        return
+                    }
+                    saveImage(image)
+                }
+            }
+
+        case "set":
+            if let v = request.viewOnly, v != viewOnlyMode {
+                viewOnlyMode = v
+                if v { canvas?.releaseInput() }
+            }
+            if let bg = request.backgroundControl {
+                defaults.set(bg, forKey: "backgroundControl")
+            }
+            if let modeRaw = request.mappingMode {
+                guard let mode = KeyboardMappingMode(rawValue: modeRaw) else {
+                    reply(AutomationResponse(ok: false, error: "不支持的键盘映射模式：\(modeRaw)"))
+                    return
+                }
+                defaults.set(mode.rawValue, forKey: "keyboardMappingMode")
+                updateCloseMenuShortcut()
+            }
+            if let z = request.zoom {
+                if z <= 1.01 { canvas?.resetMagnification() }
+                else { canvas?.setMagnificationScale(CGFloat(min(4.0, max(1.0, z)))) }
+            }
+            if let f = request.frozen, f != frozen {
+                if !f {
+                    screenSession.resume()
+                    canvas?.setFrozenImage(nil)
+                } else if let source = currentSource, let req = screenSession.beginFreeze(source) {
+                    refresh()
+                    capture.captureCurrentFrame { [weak self] image in
+                        guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                        if self.currentSource == req.source && self.screenSession.receive(image, for: req), let image {
+                            self.canvas?.setFrozenImage(image)
+                            self.refresh()
+                            var res = self.buildStatusResponse(ok: true)
+                            res.frontmostAppBefore = frontBefore
+                            res.frontmostAppAfter = self.currentFrontmostApp()
+                            reply(res)
+                        } else {
+                            self.refresh()
+                            var res = self.buildStatusResponse(ok: false, error: "冻结当前画面失败，请确认视频流在线。")
+                            res.frontmostAppBefore = frontBefore
+                            res.frontmostAppAfter = self.currentFrontmostApp()
+                            reply(res)
+                        }
+                    }
+                    return
+                } else {
+                    reply(buildStatusResponse(ok: false, error: "视频流离线，无法冻结画面。"))
+                    return
+                }
+            }
+            refresh()
+            var res = buildStatusResponse(ok: true)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = currentFrontmostApp()
+            reply(res)
+
+        case "reconnect-video":
+            switchingVideo = true
+            invalidateScreen()
+            refresh()
+            capture.reconnect()
+            var res = buildStatusResponse(ok: true)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = currentFrontmostApp()
+            reply(res)
+
+        case "reconnect-input":
+            guard !switchingVideo, let path = pairing.path(for: video) else {
+                reply(buildStatusResponse(ok: false, error: "尚未确认视频与串口配对，无法重连键鼠。"))
+                return
+            }
+            manuallyDisconnected = false
+            serial.setAutoConnectEnabled(true)
+            serial.select(path)
+            refresh()
+            var res = buildStatusResponse(ok: true)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = currentFrontmostApp()
+            reply(res)
+
+        default:
+            reply(AutomationResponse(ok: false, error: "未知命令：\(request.command)"))
+        }
     }
 
     // MARK: - Termination
@@ -1868,6 +2309,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private func shutdown(_ attempt: TerminationAttempt) {
         guard !shuttingDown else { return }
         shuttingDown = true
+        automationServer?.stop()
+        automationServer = nil
         invalidateScreen()
         syncPresentationOptions()
         saveFrame()

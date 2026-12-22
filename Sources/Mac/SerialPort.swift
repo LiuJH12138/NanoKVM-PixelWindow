@@ -151,8 +151,12 @@ final class KVMSerial {
     }
 
     func sendSpecialCombo(_ combo: SpecialKeyCombo) {
+        sendKeyReports(combo.reports)
+    }
+
+    func sendKeyReports(_ reports: [KeyboardReport]) {
         driver.queue.async { [driver] in
-            for report in combo.reports { driver.send(.keyboard(report)) }
+            for report in reports { driver.send(.keyboard(report)) }
         }
     }
 

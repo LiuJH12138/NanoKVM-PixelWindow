@@ -22,6 +22,8 @@ enum UnitChecks {
         print("PASS ScreenSessionChecks")
         try AudioChecks.runAll()
         print("PASS AudioChecks")
+        try AutomationChecks.runAll()
+        print("PASS AutomationChecks")
         print(String(format: "Unit checks passed in %.3f s", ProcessInfo.processInfo.systemUptime - start))
     }
 }

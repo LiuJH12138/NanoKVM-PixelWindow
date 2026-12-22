@@ -115,6 +115,23 @@ enum ScreenTools {
         return url
     }
 
+    static func savePNGAsync(_ image: CGImage, toExactURL url: URL,
+                             completion: @escaping @MainActor (Result<URL, Error>) -> Void) {
+        ioQueue.async {
+            let result = Result<URL, Error> {
+                let parent = url.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                let rep = NSBitmapImageRep(cgImage: image)
+                guard let png = rep.representation(using: .png, properties: [:]) else {
+                    throw ScreenToolsError.encodeFailed
+                }
+                try png.write(to: url, options: .atomic)
+                return url
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     /// Sort Vision observations (bottom-left normalized boxes) in top-to-bottom, left-to-right reading order
     /// and join observations that share the same visual line.
     static func assembleOCRLines(_ items: [(text: String, box: CGRect)]) -> String {
@@ -140,6 +157,26 @@ enum ScreenTools {
         }.joined(separator: "\n")
     }
 
+    /// Upscale small 1x capture crops so Apple Vision detects isolated single-character
+    /// glyphs (e.g. `A\tB` in 1080p Notepad) instead of discarding them as sub-threshold noise.
+    static func preparedForOCR(_ image: CGImage) -> CGImage {
+        let minSide = min(image.width, image.height)
+        let factor: Int
+        if minSide < 160 { factor = 3 }
+        else if minSide < 600 { factor = 2 }
+        else { return image }
+        let w = min(image.width * factor, 3840)
+        let h = min(image.height * factor, 2160)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? image
+    }
+
     static func recognizeText(in image: CGImage, normalizedCrop: CGRect? = nil,
                               completion: @escaping @MainActor (Result<String, Error>) -> Void) {
         let target: CGImage
@@ -153,12 +190,14 @@ enum ScreenTools {
             target = image
         }
         ocrQueue.async {
+            let prepared = preparedForOCR(target)
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
             request.automaticallyDetectsLanguage = true
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-            let handler = VNImageRequestHandler(cgImage: target, options: [:])
+            request.minimumTextHeight = 0.0
+            let handler = VNImageRequestHandler(cgImage: prepared, options: [:])
             do {
                 try handler.perform([request])
                 let observations = request.results ?? []

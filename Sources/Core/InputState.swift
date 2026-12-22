@@ -218,6 +218,7 @@ struct InputState {
     private var heldBeforeFocus: HIDModifiers = []
     private(set) var overflowCount = 0
     private(set) var duplicateKeyDownCount = 0
+    private(set) var suppressedSoloCommandTapCount = 0
     private(set) var wheelFraction: Double = 0
     private var activationButtons: UInt8 = 0
     private(set) var buttons: UInt8 = 0
@@ -299,7 +300,8 @@ struct InputState {
         return [currentReport]
     }
 
-    mutating func flagsChanged(_ modifiers: HIDModifiers, keyCode: UInt16? = nil) -> [KeyboardReport] {
+    mutating func flagsChanged(_ modifiers: HIDModifiers, keyCode: UInt16? = nil,
+                               allowSoloCommandTap: Bool = true) -> [KeyboardReport] {
         heldBeforeFocus.formIntersection(modifiers)
         guard heldBeforeFocus.isEmpty else { return [] }
         let commands = modifiers.intersection(.command)
@@ -307,7 +309,11 @@ struct InputState {
         var reports: [KeyboardReport] = []
         if commands.isEmpty {
             if commandRole == .pendingTap, !physicalModifiers.isDisjoint(with: .command), keys.isEmpty, buttons == 0 {
-                reports += syncModifiers(physicalModifiers.intersection(.command))
+                if allowSoloCommandTap {
+                    reports += syncModifiers(physicalModifiers.intersection(.command))
+                } else {
+                    suppressedSoloCommandTapCount += 1
+                }
             }
             if releasedKeys { releaseCommandKeys() }
             commandRole = .pendingTap

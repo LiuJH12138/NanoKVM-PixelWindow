@@ -603,6 +603,7 @@ final class QuickSendTextPanel: NSPanel, NSTextViewDelegate, NSTextFieldDelegate
         setAccessibilityIdentifier(isPassword ? "kvm.quickSendPassword" : "kvm.quickSendText")
         scrollView.isHidden = isPassword
         secureField.isHidden = !isPassword
+        pasteClipboardButton.isHidden = isPassword
         multilineToggle.isHidden = isPassword
         multilineToggle.state = .off
         legacyBOMToggle.isHidden = isPassword
@@ -628,7 +629,7 @@ final class QuickSendTextPanel: NSPanel, NSTextViewDelegate, NSTextFieldDelegate
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if isPassword, event.type == .keyDown, event.keyCode == 9,
            event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
-            if !event.isARepeat { loadClipboard() }
+            NSSound.beep()
             return true
         }
         return super.performKeyEquivalent(with: event)

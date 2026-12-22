@@ -21,7 +21,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg">下载 v1.4.0 通用 DMG</a></strong>
+  <strong><a href="https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.1/NanoKVM-PixelWindow-1.4.1-macOS-universal.dmg">下载 v1.4.1 通用 DMG</a></strong>
   &nbsp;·&nbsp; <a href="#核心特性">核心特性</a>
   &nbsp;·&nbsp; <a href="#快速上手">硬件接线</a>
   &nbsp;·&nbsp; <a href="#操控与快捷键速查">操控速查</a>
@@ -33,7 +33,7 @@
 </div>
 
 > [!TIP]
-> **v1.4.0 正式版已发布** — 全新带来 **60 Hz `YUVS` 无损低延迟采集、Option 毛玻璃悬浮快捷条、离线 Vision OCR、独立掩码密码直输、Mac 办公顺手键位与 HDMI USB 音频监听**。直接下载 [v1.4.0 通用 DMG][dmg] 即可使用。
+> **v1.4.1 正式版已发布** — 在 v1.4.0（60 Hz `YUVS` 采集、Option 悬浮快捷条、离线 Vision OCR、安全密码直输、HDMI 音频监听）基础上，新增 **零打扰本地控制 CLI `nanokvm-ctl`**（零抢前台、零弹窗、零剪贴板触碰），并彻底修复后台点击误弹 Windows 开始菜单、后台长文本失焦自中断与紧接短键缺字问题。直接下载 [v1.4.1 通用 DMG][dmg] 即可使用。
 
 <p align="center">
   <img src="Assets/Demo-v1.4.gif" width="100%" alt="NanoKVM PixelWindow v1.4.0 完整演示：无边框拖动与 1:1 磁吸缩放、Option 毛玻璃悬浮快捷条、离线 Vision OCR 框选识字复制，以及 2.0× 局部放大" />
@@ -107,7 +107,7 @@
 
 ### 2. 安装应用
 
-- **直接安装（推荐）**：[下载 v1.4.0 通用 DMG][dmg]，将「NanoKVM 原生窗口」拖入「应用程序」目录（[版本说明与 SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.4.0)）。
+- **直接安装（推荐）**：[下载 v1.4.1 通用 DMG][dmg]，将「NanoKVM 原生窗口」拖入「应用程序」目录（[版本说明与 SHA256](https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/tag/v1.4.1)）。
 - **从源码构建**：按下方[在 Mac 上构建与运行](#在-mac-上构建与运行)一条命令即可完成测试与本地构建。
 
 > [!TIP]
@@ -184,6 +184,25 @@
 # 3. 附带临时目录端到端构建与签名验证
 ./test.sh --with-build
 ```
+
+<details>
+<summary><strong>零打扰本地自动化 CLI（<code>nanokvm-ctl</code>）</strong></summary>
+
+应用内置了仅当前用户可访问（目录 `0700`、Unix Socket `0600`、`getpeereid` 同 UID 校验）的本地控制工具 `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`，适合脚本或 AI Agent 在**不抢占 Mac 前台焦点、不弹出模态框、不触碰用户剪贴板**的前提下操控被控机：
+
+```sh
+CTL="/Applications/NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl"
+
+"$CTL" status                                                   # 实时 JSON 状态与前台应用观测
+printf '%s' 'C:\Temp\a=1+2' | "$CTL" type-text --wait --stdin   # 单行/多行 ASCII 逐字键入（可 --multiline）
+"$CTL" press-key a --modifiers ctrl                             # 精确 USB HID 快捷键（含 equal 等）
+"$CTL" send-combo win-d                                         # 12 项系统特殊组合键
+"$CTL" ocr --region 0.0,0.05,0.6,0.4                            # 原生离线 Vision OCR 直出 JSON
+"$CTL" screenshot --out /tmp/kvm.png                            # 1:1 原始帧 PNG 无损截图
+"$CTL" set --freeze on --view-only off --zoom 1.0               # 静默切换视图与防护状态
+```
+
+</details>
 
 <details>
 <summary><strong>查看工程架构与自动化测试覆盖</strong></summary>
@@ -266,4 +285,4 @@ NanoKVM-PixelWindow/
   <sub>如果 NanoKVM PixelWindow 让你的双机桌面更顺手，欢迎点一颗 <strong>Star</strong> 支持！</sub>
 </p>
 
-[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.0/NanoKVM-PixelWindow-1.4.0-macOS-universal.dmg
+[dmg]: https://github.com/LiuJH12138/NanoKVM-PixelWindow/releases/download/v1.4.1/NanoKVM-PixelWindow-1.4.1-macOS-universal.dmg

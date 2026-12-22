@@ -133,6 +133,8 @@ enum PanelChecks {
         let fields = password.contentView!.subviews
         let field = fields.compactMap { $0 as? NSSecureTextField }.first!
         let preview = fields.compactMap { ($0 as? NSScrollView)?.documentView as? NSTextView }.first!
+        let pasteBtn = fields.compactMap { $0 as? NSButton }.first { $0.title == "填入剪贴板" }
+        try check(pasteBtn?.isHidden == true, "password mode exposed paste-clipboard button")
         try check(password.initialFirstResponder === field && !field.isHidden && field.stringValue.isEmpty &&
                   preview.string.isEmpty, "password entry populated or exposed plain preview")
         let before = results.count

@@ -164,6 +164,8 @@ final class PixelView: NSView {
     private var magnification = MagnificationState()
     private var magnifyScrollAccumulator: Double = 0
     private var magnifyScrollReleased = false
+    private(set) var suppressedBackgroundWinClickCount = 0
+    var suppressedSoloCommandTapCount: Int { input.suppressedSoloCommandTapCount }
     private var panningMagnification: (button: UInt8, start: NSPoint, last: NSPoint, moved: Bool)?
     private var frozenAspect: CGFloat?
     private var resize: (handle: ResizeHandle, frame: NSRect, start: NSPoint, area: NSRect)?
@@ -233,7 +235,10 @@ final class PixelView: NSView {
         didSet {
             guard oldValue != routingState else { return }
             if oldValue.allowsForwarding {
-                releaseInput()
+                // Entering text typing must preserve already-queued key chords in
+                // SerialMachine; SerialDriver.startTyping drains them before its release barrier.
+                if routingState == .typingText { resetLocalInput() }
+                else { releaseInput() }
             } else if routesInput {
                 resetLocalInput()
             }
@@ -450,6 +455,10 @@ final class PixelView: NSView {
         }
     }
 
+    func resetLocalModifiersOnly() {
+        resetLocalInput()
+    }
+
     func releaseInput() {
         resetLocalInput()
         serial.resetInput()
@@ -593,11 +602,19 @@ final class PixelView: NSView {
 
     private func down(_ event: NSEvent, button: UInt8) {
         guard let window, window.attachedSheet == nil, !isSelectingRegion, !isAdjustingWindow else { return }
-        let backgroundReady = allowsBackgroundInput && routesInput && window.isVisible && !window.isMiniaturized
+        let backgroundVisible = allowsBackgroundInput && window.isVisible && !window.isMiniaturized
+        let backgroundReady = backgroundVisible && routesInput
+        let point = convert(event.locationInWindow, from: nil)
+        // When background control is enabled, clicks on a paused canvas (frozen / view-only / typing)
+        // must silently be ignored without stealing foreground focus from the user.
+        if backgroundVisible && !routesInput &&
+            (routingState == .frozen || routingState == .viewOnly || routingState == .typingText) &&
+            !event.modifierFlags.contains(.option) && handle(at: point, activating: false) == nil {
+            return
+        }
         let activating = !backgroundReady && (!window.isKeyWindow || window.firstResponder !== self || !NSApp.isActive ||
             (activation?.number == event.eventNumber && activation?.timestamp == event.timestamp))
         activation = nil
-        let point = convert(event.locationInWindow, from: nil)
         let edge = handle(at: point, activating: activating)
         if activating {
             NSApp.activate(ignoringOtherApps: true)
@@ -643,7 +660,7 @@ final class PixelView: NSView {
         guard routesInput, edge == nil, bounds.contains(point),
               let position = videoPosition(point, in: preview.frame, aspect: aspect, clampToBounds: false),
               input.beginMouseGesture(button: button, windowActive: true) else { return }
-        send(input.synchronizeMouseModifiers(modifiers(event)))
+        send(input.synchronizeMouseModifiers(mouseModifiers(for: event)))
         serial.mouse(position, buttons: input.buttons)
     }
 
@@ -792,7 +809,7 @@ final class PixelView: NSView {
                                       isDirectionInverted: event.isDirectionInvertedFromDevice,
                                       isMomentum: !event.momentumPhase.isEmpty, isGestureEnded: ended)
         guard !steps.isEmpty else { return }
-        send(input.synchronizeMouseModifiers(modifiers(event), wheel: true))
+        send(input.synchronizeMouseModifiers(mouseModifiers(for: event), wheel: true))
         for step in steps { serial.mouse(position, buttons: input.buttons, wheel: Int(step)) }
         send(input.finishMouseModifiers())
     }
@@ -801,13 +818,29 @@ final class PixelView: NSView {
         HIDModifiers(macFlags: event.modifierFlags.rawValue)
     }
 
+    /// Background clicks on macOS (including Computer Use non-activating clicks)
+    /// often carry `.command`. Forwarding `.command` as Windows `Win` on a click
+    /// emits `Win Down -> Click -> Win Up`, which pops up the Windows Start Menu.
+    private func mouseModifiers(for event: NSEvent) -> HIDModifiers {
+        let raw = modifiers(event)
+        guard !raw.isDisjoint(with: .command) else { return raw }
+        let isBackground = isBackgroundForwardingReady || !(window?.isKeyWindow == true && NSApp.isActive)
+        if isBackground || input.physicalModifiers.isDisjoint(with: .command) {
+            input.discardPendingCommand()
+            suppressedBackgroundWinClickCount += 1
+            return raw.subtracting(.command)
+        }
+        return raw
+    }
+
     private func send(_ reports: [KeyboardReport]) {
         for report in reports { serial.keyboard(report.modifiers, report.keys) }
     }
 
     override func flagsChanged(with event: NSEvent) {
         guard routesInput else { return }
-        send(input.flagsChanged(modifiers(event), keyCode: event.keyCode))
+        let allowSoloCommandTap = window?.isKeyWindow == true && NSApp.isActive
+        send(input.flagsChanged(modifiers(event), keyCode: event.keyCode, allowSoloCommandTap: allowSoloCommandTap))
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

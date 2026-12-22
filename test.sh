@@ -18,6 +18,9 @@ min=$(plutil -extract LSMinimumSystemVersion raw -o - Info.plist)
 target="$(uname -m)-apple-macosx${min}"
 xcrun swiftc -typecheck -swift-version 5 -warnings-as-errors -target "$target" \
     Sources/Core/*.swift Sources/Mac/*.swift Sources/App/main.swift
+xcrun swiftc -typecheck -swift-version 5 -warnings-as-errors -target "$target" \
+    Sources/Core/InputState.swift Sources/Core/SerialCodec.swift Sources/Core/TextTyper.swift \
+    Sources/Core/AutomationProtocol.swift Sources/CLI/main.swift
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pixelwindow-tests.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
