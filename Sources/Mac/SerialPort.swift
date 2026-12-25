@@ -65,6 +65,7 @@ final class KVMSerial {
     }
 
     var snapshot: SerialSnapshot { driver.queue.sync { driver.snapshot } }
+    var lastPointer: AbsoluteMouseReport { driver.queue.sync { driver.lastPointer } }
     var connected: Bool { snapshot.connected }
     var ready: Bool { snapshot.ready }
     var selectedPath: String? { snapshot.selectedPath }
@@ -142,6 +143,16 @@ final class KVMSerial {
                     driver.send(.wheel(report))
                     rest -= Int(report.wheel)
                 }
+            }
+        }
+    }
+
+    func sendMouseReport(_ report: AbsoluteMouseReport, motion: Bool = false) {
+        driver.queue.async { [driver] in
+            if report.wheel != 0 {
+                driver.send(.wheel(report))
+            } else {
+                driver.send(motion ? .mouseMotion(report) : .mouseButton(report))
             }
         }
     }
@@ -242,6 +253,7 @@ private final class SerialDriver {
     private var progressHandler: ((TextTypingProgress) -> Void)?
     private var completionHandler: ((TextTypingResult) -> Void)?
     var isTyping: Bool { typer != nil }
+    var lastPointer: AbsoluteMouseReport { machine.lastWrittenPointer }
     var acceptsInput: Bool { videoLive && !isTyping && machine.phase == .ready }
     var onSnapshot: ((SerialSnapshot) -> Void)?
 

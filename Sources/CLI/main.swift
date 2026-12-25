@@ -17,34 +17,35 @@ private func usage() -> Never {
 
     零打扰本地控制命令（不抢前台焦点、不弹窗、不触碰用户剪贴板）：
       status
-      type-text [--multiline] [--wait] [--timeout <sec>] (--text <str> | --file <path> | --stdin)
+      move --x <n> --y <n> [--norm] [后置观测参数]
+      click --x <n> --y <n> [--norm] [--button left|right|middle] [--count 1|2|3] [--modifiers ctrl,shift,alt] [后置观测参数]
+      double-click --x <n> --y <n> [--norm] [--button left|right|middle] [--modifiers ctrl,shift,alt] [后置观测参数]
+      right-click --x <n> --y <n> [--norm] [--count 1|2|3] [--modifiers ctrl,shift,alt] [后置观测参数]
+      drag --from-x <n> --from-y <n> --to-x <n> --to-y <n> [--norm] [--button left|right] [--steps <n>] [--duration-ms <ms>] [后置观测参数]
+      scroll [--x <n> --y <n>] [--norm] --delta <int> [--repeat <n>] [后置观测参数]
+      type-text [--multiline] [--wait] [--timeout <sec>] (--text <str> | --file <path> | --stdin) [后置观测参数]
       type-secret [--wait] [--timeout <sec>] --stdin
       cancel-typing
-      send-combo <ctrl-alt-del|win-l|alt-tab|print-screen|ctrl-shift-esc|win-tab|win-d|win-e|win-v|win-shift-s|alt-f4|ctrl-alt-tab>
-      press-key <key> [--modifiers ctrl,shift,alt,win]
-      ocr [--region x,y,w,h]
-      screenshot --out <path>
+      send-combo <ctrl-alt-del|win-l|alt-tab|print-screen|ctrl-shift-esc|win-tab|win-d|win-e|win-v|win-shift-s|alt-f4|ctrl-alt-tab> [后置观测参数]
+      press-key <key> [--modifiers ctrl,shift,alt,win] [后置观测参数]
+      ocr [--region x,y,w,h] [--boxes]
+      screenshot --out <path> [--region x,y,w,h]
       set [--view-only on|off] [--freeze on|off] [--zoom <1.0-4.0>] [--background-control on|off] [--mapping standard|macFriendly|swapCommandControl]
       reconnect-video
       reconnect-input
+
+    坐标口径：
+      默认使用原始视频帧像素坐标（0..<videoWidth, 0..<videoHeight）；加 --norm 切换为 0..1 归一化左上角坐标。
+      scroll 省略 --x/--y 时，默认在当前指针位置（尚无记录时为画面中心）滚动；--delta 正数向上、负数向下。
+
+    后置观测参数（支持 move/click/double-click/right-click/drag/scroll/press-key/send-combo/type-text）：
+      --after-delay-ms <0..10000>     动作完成后等待画面更新（指定截图或 OCR 时默认 150ms）
+      --after-screenshot <path>       等待后保存截图 PNG（可配合 --after-region）
+      --after-ocr                     等待后执行离线 OCR（可配合 --after-region 与 --boxes）
+      --after-region x,y,w,h          后置截图/OCR 归一化裁剪区域（0..1）
     \n
     """, stderr)
     exit(2)
-}
-
-private func parseBool(_ value: String) -> Bool? {
-    switch value.lowercased() {
-    case "on", "true", "1", "yes": return true
-    case "off", "false", "0", "no": return false
-    default: return nil
-    }
-}
-
-private func parseRegion(_ value: String) -> AutomationRegion? {
-    let parts = value.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-    guard parts.count == 4 else { return nil }
-    let r = AutomationRegion(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
-    return r.cgRect == nil ? nil : r
 }
 
 private func sendRequest(_ request: AutomationRequest, socketPath: String, readTimeoutSeconds: Int) -> AutomationResponse {
@@ -122,120 +123,18 @@ private func sendRequest(_ request: AutomationRequest, socketPath: String, readT
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
-guard let cmd = args.first else { usage() }
-let rest = Array(args.dropFirst())
-
-var req = AutomationRequest(command: cmd)
-var readTimeout = 30
-var socketPath = AutomationProtocol.defaultSocketURL().path
-
-func nextArg(_ list: [String], _ index: inout Int, _ flag: String) -> String {
-    index += 1
-    guard index < list.count else { fail("参数 \(flag) 缺少取值。", code: 2) }
-    return list[index]
-}
-
-var i = 0
-var useStdin = false
-var filePath: String?
-var positional: [String] = []
-while i < rest.count {
-    let arg = rest[i]
-    switch arg {
-    case "--socket":
-        socketPath = nextArg(rest, &i, arg)
-    case "--multiline":
-        req.allowMultiline = true
-    case "--wait":
-        req.wait = true
-    case "--timeout":
-        let raw = nextArg(rest, &i, arg)
-        guard let sec = Double(raw), sec > 0 else { fail("--timeout 必须是正数。", code: 2) }
-        req.timeoutSeconds = sec
-        readTimeout = Int(ceil(sec)) + 5
-    case "--text":
-        req.text = nextArg(rest, &i, arg)
-    case "--file":
-        filePath = nextArg(rest, &i, arg)
-    case "--stdin":
-        useStdin = true
-    case "--modifiers":
-        req.modifiers = nextArg(rest, &i, arg).split(separator: ",").map(String.init)
-    case "--region":
-        let raw = nextArg(rest, &i, arg)
-        guard let region = parseRegion(raw) else { fail("--region 格式应为 x,y,w,h（归一化 0..1）。", code: 2) }
-        req.region = region
-    case "--out":
-        req.outputPath = nextArg(rest, &i, arg)
-    case "--view-only":
-        guard let v = parseBool(nextArg(rest, &i, arg)) else { fail("--view-only 仅支持 on/off。", code: 2) }
-        req.viewOnly = v
-    case "--freeze":
-        guard let v = parseBool(nextArg(rest, &i, arg)) else { fail("--freeze 仅支持 on/off。", code: 2) }
-        req.frozen = v
-    case "--zoom":
-        let raw = nextArg(rest, &i, arg)
-        guard let v = Double(raw), v >= 1.0, v <= 4.0 else { fail("--zoom 范围应为 1.0–4.0。", code: 2) }
-        req.zoom = v
-    case "--background-control":
-        guard let v = parseBool(nextArg(rest, &i, arg)) else { fail("--background-control 仅支持 on/off。", code: 2) }
-        req.backgroundControl = v
-    case "--mapping":
-        req.mappingMode = nextArg(rest, &i, arg)
-    case "-h", "--help":
-        usage()
-    default:
-        if arg.hasPrefix("-") { fail("未知参数：\(arg)", code: 2) }
-        positional.append(arg)
-    }
-    i += 1
-}
-
-switch cmd {
-case "status", "cancel-typing", "reconnect-video", "reconnect-input":
-    break
-case "type-text", "type-secret":
-    if cmd == "type-secret" {
-        req.isSecret = true
-        req.allowMultiline = false
-    }
-    if useStdin {
-        let data = FileHandle.standardInput.readDataToEndOfFile()
-        guard let text = String(data: data, encoding: .utf8) else { fail("标准输入不是有效 UTF-8 文本。", code: 2) }
-        req.text = text
-    } else if let filePath {
-        guard cmd != "type-secret" else { fail("type-secret 仅允许 --stdin 输入，禁止从磁盘文件读取。", code: 2) }
-        guard let text = try? String(contentsOfFile: filePath, encoding: .utf8) else { fail("无法读取文本文件：\(filePath)", code: 2) }
-        req.text = text
-    } else if req.text == nil {
-        fail("\(cmd) 需要通过 --stdin、--text 或 --file 提供文本。", code: 2)
-    }
-    if req.wait == true && req.timeoutSeconds == nil {
-        let count = req.text?.utf8.count ?? 0
-        let estimate = max(20, Int(ceil(Double(count) * 0.12)) + 15)
-        req.timeoutSeconds = Double(estimate)
-        readTimeout = estimate + 5
-    }
-case "send-combo":
-    guard let name = positional.first else { fail("send-combo 需要组合键名称。", code: 2) }
-    req.combo = name
-case "press-key":
-    guard let key = positional.first else { fail("press-key 需要键名。", code: 2) }
-    req.key = key
-case "ocr":
-    readTimeout = max(readTimeout, 30)
-case "screenshot":
-    guard req.outputPath != nil else { fail("screenshot 需要 --out <path>。", code: 2) }
-case "set":
-    break
-default:
+let parsed = AutomationCLIParser.parse(args)
+switch parsed {
+case .help:
     usage()
+case .failure(let message):
+    fail(message, code: 2)
+case .request(let req, let socketPath, let readTimeout):
+    let response = sendRequest(req, socketPath: socketPath, readTimeoutSeconds: readTimeout)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    if let data = try? encoder.encode(response), let str = String(data: data, encoding: .utf8) {
+        print(str)
+    }
+    exit(response.ok ? 0 : 1)
 }
-
-let response = sendRequest(req, socketPath: socketPath, readTimeoutSeconds: readTimeout)
-let encoder = JSONEncoder()
-encoder.outputFormatting = [.sortedKeys]
-if let data = try? encoder.encode(response), let str = String(data: data, encoding: .utf8) {
-    print(str)
-}
-exit(response.ok ? 0 : 1)

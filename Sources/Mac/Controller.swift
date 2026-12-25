@@ -261,6 +261,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var typingCompletionWaiter: ((TextTypingResult) -> Void)?
     private var lastTypingStatus: AutomationTypingStatus?
     private var automationServer: AutomationServer?
+    private var mouseActionInFlight = false
+    private var activeMouseCancel: (() -> Void)?
     private var cancelling = false
     private var pixels = CGSize(width: 1920, height: 1080)
     private var zoom: CGFloat = 1
@@ -1945,6 +1947,250 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         return res
     }
 
+    private func executeAutomationMouseSteps(
+        _ steps: [AutomationHIDStep],
+        onComplete: @escaping @MainActor (String?) -> Void
+    ) {
+        guard !mouseActionInFlight else {
+            onComplete("已有鼠标自动化动作正在执行，请稍后重试。")
+            return
+        }
+        refresh()
+        guard let canvas, canvas.routesInput else {
+            onComplete("当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。")
+            return
+        }
+        let startVideoGen = video.generation
+        let startPortGen = keyboard.generation
+        let startTarget = targetSession
+        mouseActionInFlight = true
+        var buttonPressed = false
+        var modifiersHeld = false
+        var pendingWork: DispatchWorkItem?
+        var finished = false
+
+        func finish(_ error: String?) {
+            guard !finished else { return }
+            finished = true
+            pendingWork?.cancel()
+            pendingWork = nil
+            activeMouseCancel = nil
+            mouseActionInFlight = false
+            if error != nil && (buttonPressed || modifiersHeld) {
+                serial.resetInput()
+                buttonPressed = false
+                modifiersHeld = false
+            }
+            onComplete(error)
+        }
+
+        activeMouseCancel = { [weak self] in
+            guard let self else { finish("应用已退出。"); return }
+            finish("鼠标动作已中断（\(self.buildStatusResponse().routingState ?? "状态变更")），已释放按键与修饰键。")
+        }
+
+        func runStep(_ index: Int) {
+            guard !finished else { return }
+            if index >= steps.count {
+                // Guarantee neutral state even if caller passed a custom sequence.
+                if buttonPressed || modifiersHeld {
+                    serial.resetInput()
+                    buttonPressed = false
+                    modifiersHeld = false
+                }
+                finish(nil)
+                return
+            }
+            refresh()
+            guard !exitPending, !shuttingDown,
+                  self.canvas?.routesInput == true,
+                  video.generation == startVideoGen,
+                  keyboard.generation == startPortGen,
+                  targetSession == startTarget else {
+                finish("键鼠转发状态已变更（\(buildStatusResponse().routingState ?? "已中断")），已自动释放鼠标按键与修饰键。")
+                return
+            }
+            switch steps[index] {
+            case .keyboard(let report):
+                modifiersHeld = report.modifiers != 0 || !report.keys.isEmpty
+                serial.keyboard(report.modifiers, report.keys)
+                runStep(index + 1)
+            case .mouse(let report, let motion):
+                buttonPressed = report.buttons != 0
+                serial.sendMouseReport(report, motion: motion)
+                runStep(index + 1)
+            case .delayMs(let ms):
+                if ms <= 0 {
+                    runStep(index + 1)
+                } else {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard self != nil else { finish("应用已退出。"); return }
+                        runStep(index + 1)
+                    }
+                    pendingWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: work)
+                }
+            }
+        }
+
+        runStep(0)
+    }
+
+    private func finishWithPostObservation(
+        _ observation: AutomationPostObservation,
+        frontBefore: AutomationFrontmostApp,
+        startTime: UInt64,
+        configure: @escaping @MainActor (inout AutomationResponse) -> Void = { _ in },
+        reply: @escaping @Sendable (AutomationResponse) -> Void
+    ) {
+        func sendFinal(_ ok: Bool, error: String? = nil, decorate: (inout AutomationResponse) -> Void = { _ in }) {
+            var res = buildStatusResponse(ok: ok, error: error)
+            configure(&res)
+            decorate(&res)
+            res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = currentFrontmostApp()
+            reply(res)
+        }
+
+        guard observation.hasAny else {
+            sendFinal(true)
+            return
+        }
+
+        let performObservation: @MainActor () -> Void = { [weak self] in
+            guard let self else {
+                reply(AutomationResponse(ok: false, error: "应用已退出。"))
+                return
+            }
+            guard !self.exitPending, !self.shuttingDown else {
+                reply(AutomationResponse(ok: false, error: "NanoKVM 正在退出。"))
+                return
+            }
+            guard observation.needsFrame else {
+                sendFinal(true)
+                return
+            }
+            guard let source = self.currentSource else {
+                sendFinal(false, error: "动作已执行，但视频画面离线，无法执行后置观测。")
+                return
+            }
+            let cropRect = observation.region?.cgRect
+            let handleFrame: @MainActor (CGImage?) -> Void = { [weak self] image in
+                guard self != nil else {
+                    reply(AutomationResponse(ok: false, error: "应用已退出。"))
+                    return
+                }
+                guard let image else {
+                    sendFinal(false, error: "动作已执行，但未能抓取后置观测视频帧。")
+                    return
+                }
+                var pending = (observation.screenshotPath != nil ? 1 : 0) + (observation.runOCR ? 1 : 0)
+                var savedPath: String?
+                var outWidth: Int?
+                var outHeight: Int?
+                var ocrText: String?
+                var ocrLines: [String]?
+                var ocrItems: [AutomationOCRItem]?
+                var errors: [String] = []
+
+                @MainActor func maybeFinish() {
+                    pending -= 1
+                    guard pending == 0 else { return }
+                    let ok = errors.isEmpty
+                    let err = errors.isEmpty ? nil : errors.joined(separator: "；")
+                    sendFinal(ok, error: err) { res in
+                        res.videoWidth = image.width
+                        res.videoHeight = image.height
+                        if let savedPath {
+                            res.outputPath = savedPath
+                            res.outputWidth = outWidth
+                            res.outputHeight = outHeight
+                        }
+                        if let ocrText {
+                            res.text = ocrText
+                            res.lines = ocrLines
+                            if observation.includeBoxes {
+                                res.items = ocrItems ?? []
+                            }
+                        }
+                    }
+                }
+
+                if let shotPath = observation.screenshotPath {
+                    let targetImage: CGImage?
+                    if let cropRect {
+                        targetImage = ScreenTools.crop(image, normalizedRect: cropRect)
+                    } else {
+                        targetImage = image
+                    }
+                    if let targetImage {
+                        let outURL = URL(fileURLWithPath: shotPath)
+                        ScreenTools.savePNGAsync(targetImage, toExactURL: outURL) { result in
+                            switch result {
+                            case .success(let saved):
+                                savedPath = saved.path
+                                outWidth = targetImage.width
+                                outHeight = targetImage.height
+                            case .failure(let error):
+                                errors.append("后置截图失败：\(error.localizedDescription)")
+                            }
+                            maybeFinish()
+                        }
+                    } else {
+                        errors.append(ScreenToolsError.emptySelection.localizedDescription)
+                        maybeFinish()
+                    }
+                }
+
+                if observation.runOCR {
+                    ScreenTools.recognizeTextDetailed(in: image, normalizedCrop: cropRect) { result in
+                        switch result {
+                        case .success(let detailed):
+                            ocrText = detailed.text
+                            ocrLines = detailed.lines
+                            if observation.includeBoxes { ocrItems = detailed.items }
+                        case .failure(let error):
+                            if let toolErr = error as? ScreenToolsError, toolErr == .noTextFound {
+                                // Action succeeded; empty post-action OCR region is a valid observation.
+                                ocrText = ""
+                                ocrLines = []
+                                if observation.includeBoxes { ocrItems = [] }
+                            } else {
+                                errors.append("后置 OCR 失败：\(error.localizedDescription)")
+                            }
+                        }
+                        maybeFinish()
+                    }
+                }
+            }
+
+            if let image = self.screenSession.image {
+                handleFrame(image)
+            } else {
+                self.capture.captureCurrentFrame { [weak self] image in
+                    guard let self else {
+                        reply(AutomationResponse(ok: false, error: "应用已退出。"))
+                        return
+                    }
+                    guard self.currentSource == source else {
+                        sendFinal(false, error: "动作已执行，但视频设备已变更，已放弃旧帧。")
+                        return
+                    }
+                    handleFrame(image)
+                }
+            }
+        }
+
+        if observation.delayMs > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(observation.delayMs)) {
+                MainActor.assumeIsolated { performObservation() }
+            }
+        } else {
+            performObservation()
+        }
+    }
+
     /// Automation entry point for `nanokvm-ctl`. Never activates the app,
     /// never opens sheets/menus, and never touches the user's clipboard.
     func handleAutomationRequest(_ request: AutomationRequest, reply: @escaping @Sendable (AutomationResponse) -> Void) {
@@ -1953,6 +2199,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             return
         }
         let frontBefore = currentFrontmostApp()
+        let startTime = DispatchTime.now().uptimeNanoseconds
+
+        let observation: AutomationPostObservation
+        switch AutomationProtocol.resolvePostObservation(for: request) {
+        case .success(let obs):
+            observation = obs
+        case .failure(let err):
+            reply(AutomationResponse(ok: false, error: err.message))
+            return
+        }
+
         switch request.command {
         case "status":
             reply(buildStatusResponse())
@@ -1970,6 +2227,232 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             res.frontmostAppBefore = frontBefore
             res.frontmostAppAfter = currentFrontmostApp()
             reply(res)
+
+        case "move":
+            guard let x = request.x, let y = request.y else {
+                reply(AutomationResponse(ok: false, error: "move 缺少 --x 或 --y 坐标。"))
+                return
+            }
+            refresh()
+            guard let canvas, canvas.routesInput else {
+                reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
+                return
+            }
+            let point: AutomationMousePoint
+            switch AutomationProtocol.resolveMouseCoordinate(
+                x: x, y: y, normalized: request.normalized == true,
+                videoWidth: Int(pixels.width), videoHeight: Int(pixels.height)
+            ) {
+            case .success(let p): point = p
+            case .failure(let err):
+                reply(buildStatusResponse(ok: false, error: err.message))
+                return
+            }
+            let steps = AutomationProtocol.buildMoveSteps(to: point)
+            executeAutomationMouseSteps(steps) { [weak self] error in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                if let error {
+                    var res = self.buildStatusResponse(ok: false, error: error)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                    res.hidX = Int(point.hidX)
+                    res.hidY = Int(point.hidY)
+                }, reply: reply)
+            }
+
+        case "click", "double-click", "right-click":
+            guard let x = request.x, let y = request.y else {
+                reply(AutomationResponse(ok: false, error: "\(request.command) 缺少 --x 或 --y 坐标。"))
+                return
+            }
+            let defaultButton: AutomationMouseButton = request.command == "right-click" ? .right : .left
+            let button: AutomationMouseButton
+            if let rawBtn = request.button {
+                guard let parsed = AutomationMouseButton.parse(rawBtn) else {
+                    reply(AutomationResponse(ok: false, error: "无效的鼠标按键：\(rawBtn)（仅支持 left、right、middle）。"))
+                    return
+                }
+                button = parsed
+            } else {
+                button = defaultButton
+            }
+            let count = request.count ?? (request.command == "double-click" ? 2 : 1)
+            let mods: HIDModifiers
+            switch AutomationProtocol.parseMouseModifiers(request.modifiers ?? []) {
+            case .success(let parsed): mods = parsed
+            case .failure(let err):
+                reply(AutomationResponse(ok: false, error: err.message))
+                return
+            }
+            refresh()
+            guard let canvas, canvas.routesInput else {
+                reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
+                return
+            }
+            let point: AutomationMousePoint
+            switch AutomationProtocol.resolveMouseCoordinate(
+                x: x, y: y, normalized: request.normalized == true,
+                videoWidth: Int(pixels.width), videoHeight: Int(pixels.height)
+            ) {
+            case .success(let p): point = p
+            case .failure(let err):
+                reply(buildStatusResponse(ok: false, error: err.message))
+                return
+            }
+            let steps: [AutomationHIDStep]
+            switch AutomationProtocol.buildClickSteps(at: point, button: button, count: count, modifiers: mods) {
+            case .success(let built): steps = built
+            case .failure(let err):
+                reply(AutomationResponse(ok: false, error: err.message))
+                return
+            }
+            executeAutomationMouseSteps(steps) { [weak self] error in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                if let error {
+                    var res = self.buildStatusResponse(ok: false, error: error)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                    res.hidX = Int(point.hidX)
+                    res.hidY = Int(point.hidY)
+                }, reply: reply)
+            }
+
+        case "drag":
+            guard let fromX = request.fromX, let fromY = request.fromY,
+                  let toX = request.toX, let toY = request.toY else {
+                reply(AutomationResponse(ok: false, error: "drag 缺少起点或终点坐标。"))
+                return
+            }
+            let button: AutomationMouseButton
+            if let rawBtn = request.button {
+                guard let parsed = AutomationMouseButton.parse(rawBtn) else {
+                    reply(AutomationResponse(ok: false, error: "无效的鼠标按键：\(rawBtn)（drag 仅支持 left 或 right）。"))
+                    return
+                }
+                button = parsed
+            } else {
+                button = .left
+            }
+            refresh()
+            guard let canvas, canvas.routesInput else {
+                reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
+                return
+            }
+            let norm = request.normalized == true
+            let w = Int(pixels.width), h = Int(pixels.height)
+            let fromPoint: AutomationMousePoint
+            switch AutomationProtocol.resolveMouseCoordinate(x: fromX, y: fromY, normalized: norm, videoWidth: w, videoHeight: h) {
+            case .success(let p): fromPoint = p
+            case .failure(let err):
+                reply(buildStatusResponse(ok: false, error: "起点\(err.message)"))
+                return
+            }
+            let toPoint: AutomationMousePoint
+            switch AutomationProtocol.resolveMouseCoordinate(x: toX, y: toY, normalized: norm, videoWidth: w, videoHeight: h) {
+            case .success(let p): toPoint = p
+            case .failure(let err):
+                reply(buildStatusResponse(ok: false, error: "终点\(err.message)"))
+                return
+            }
+            let steps: [AutomationHIDStep]
+            switch AutomationProtocol.buildDragSteps(
+                from: fromPoint, to: toPoint, button: button,
+                steps: request.steps ?? AutomationProtocol.defaultDragSteps,
+                durationMs: request.durationMs ?? AutomationProtocol.defaultDragDurationMs
+            ) {
+            case .success(let built): steps = built
+            case .failure(let err):
+                reply(AutomationResponse(ok: false, error: err.message))
+                return
+            }
+            executeAutomationMouseSteps(steps) { [weak self] error in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                if let error {
+                    var res = self.buildStatusResponse(ok: false, error: error)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                    res.hidX = Int(toPoint.hidX)
+                    res.hidY = Int(toPoint.hidY)
+                }, reply: reply)
+            }
+
+        case "scroll":
+            guard let delta = request.delta else {
+                reply(AutomationResponse(ok: false, error: "scroll 缺少 --delta 参数。"))
+                return
+            }
+            if (request.x == nil) != (request.y == nil) {
+                reply(AutomationResponse(ok: false, error: "scroll 的 --x 与 --y 必须同时提供或同时省略。"))
+                return
+            }
+            refresh()
+            guard let canvas, canvas.routesInput else {
+                reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
+                return
+            }
+            let targetPoint: AutomationMousePoint
+            let moveFirst: Bool
+            if let x = request.x, let y = request.y {
+                switch AutomationProtocol.resolveMouseCoordinate(
+                    x: x, y: y, normalized: request.normalized == true,
+                    videoWidth: Int(pixels.width), videoHeight: Int(pixels.height)
+                ) {
+                case .success(let p): targetPoint = p
+                case .failure(let err):
+                    reply(buildStatusResponse(ok: false, error: err.message))
+                    return
+                }
+                moveFirst = true
+            } else {
+                let current = serial.lastPointer
+                targetPoint = AutomationMousePoint(
+                    normX: Double(current.x) / 4095.0,
+                    normY: Double(current.y) / 4095.0,
+                    hidX: current.x,
+                    hidY: current.y
+                )
+                moveFirst = false
+            }
+            let steps: [AutomationHIDStep]
+            switch AutomationProtocol.buildScrollSteps(
+                at: targetPoint, moveFirst: moveFirst,
+                delta: delta, repeatCount: request.repeatCount ?? 1
+            ) {
+            case .success(let built): steps = built
+            case .failure(let err):
+                reply(AutomationResponse(ok: false, error: err.message))
+                return
+            }
+            executeAutomationMouseSteps(steps) { [weak self] error in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                if let error {
+                    var res = self.buildStatusResponse(ok: false, error: error)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                    res.hidX = Int(targetPoint.hidX)
+                    res.hidY = Int(targetPoint.hidY)
+                }, reply: reply)
+            }
 
         case "type-text", "type-secret":
             guard let text = request.text, !text.isEmpty else {
@@ -1991,8 +2474,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 reply(buildStatusResponse(ok: false, error: issue.localizedDescription))
                 return
             }
-            let wait = request.wait == true
-            let startTime = DispatchTime.now().uptimeNanoseconds
+            let wait = request.wait == true || observation.hasAny
             var didReply = false
             var timeoutWork: DispatchWorkItem?
             let finishWait: @MainActor (TextTypingResult?) -> Void = { [weak self] result in
@@ -2006,18 +2488,30 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 }
                 let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
                 if let result {
-                    let ok: Bool
-                    let err: String?
                     switch result {
-                    case .completed: ok = true; err = nil
-                    case .cancelled: ok = false; err = "逐字键入已取消。"
-                    case .failed(_, let reason): ok = false; err = reason
+                    case .completed:
+                        if observation.hasAny {
+                            self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, reply: reply)
+                        } else {
+                            var res = self.buildStatusResponse(ok: true)
+                            res.elapsedMs = elapsed
+                            res.frontmostAppBefore = frontBefore
+                            res.frontmostAppAfter = self.currentFrontmostApp()
+                            reply(res)
+                        }
+                    case .cancelled:
+                        var res = self.buildStatusResponse(ok: false, error: "逐字键入已取消。")
+                        res.elapsedMs = elapsed
+                        res.frontmostAppBefore = frontBefore
+                        res.frontmostAppAfter = self.currentFrontmostApp()
+                        reply(res)
+                    case .failed(_, let reason):
+                        var res = self.buildStatusResponse(ok: false, error: reason)
+                        res.elapsedMs = elapsed
+                        res.frontmostAppBefore = frontBefore
+                        res.frontmostAppAfter = self.currentFrontmostApp()
+                        reply(res)
                     }
-                    var res = self.buildStatusResponse(ok: ok, error: err)
-                    res.elapsedMs = elapsed
-                    res.frontmostAppBefore = frontBefore
-                    res.frontmostAppAfter = self.currentFrontmostApp()
-                    reply(res)
                 } else {
                     var res = self.buildStatusResponse(ok: false, error: "等待键入超时，任务仍在后台运行（可查 status 或 cancel-typing）。")
                     res.elapsedMs = elapsed
@@ -2054,10 +2548,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 return
             }
             serial.sendSpecialCombo(combo)
-            var res = buildStatusResponse(ok: true)
-            res.frontmostAppBefore = frontBefore
-            res.frontmostAppAfter = currentFrontmostApp()
-            reply(res)
+            finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, reply: reply)
 
         case "press-key":
             guard let key = request.key,
@@ -2071,10 +2562,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 return
             }
             serial.sendKeyReports(reports)
-            var res = buildStatusResponse(ok: true)
-            res.frontmostAppBefore = frontBefore
-            res.frontmostAppAfter = currentFrontmostApp()
-            reply(res)
+            finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, reply: reply)
 
         case "ocr":
             guard let source = currentSource else {
@@ -2091,16 +2579,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             } else {
                 cropRect = nil
             }
+            let includeBoxes = request.includeBoxes == true
             let runOCR: (CGImage?) -> Void = { [weak self] image in
                 guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
                 guard let image else { reply(self.buildStatusResponse(ok: false, error: "未能抓取当前视频帧。")); return }
-                ScreenTools.recognizeText(in: image, normalizedCrop: cropRect) { [weak self] result in
+                ScreenTools.recognizeTextDetailed(in: image, normalizedCrop: cropRect) { [weak self] result in
                     guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
                     switch result {
-                    case .success(let text):
+                    case .success(let detailed):
                         var res = self.buildStatusResponse(ok: true)
-                        res.text = text
-                        res.lines = text.components(separatedBy: "\n")
+                        res.text = detailed.text
+                        res.lines = detailed.lines
+                        if includeBoxes { res.items = detailed.items }
                         res.videoWidth = image.width
                         res.videoHeight = image.height
                         res.frontmostAppBefore = frontBefore
@@ -2132,6 +2622,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 reply(AutomationResponse(ok: false, error: "缺少输出路径 --out。"))
                 return
             }
+            let cropRect: CGRect?
+            if let region = request.region {
+                guard let rect = region.cgRect else {
+                    reply(AutomationResponse(ok: false, error: "无效的归一化区域。"))
+                    return
+                }
+                cropRect = rect
+            } else {
+                cropRect = nil
+            }
             guard let source = currentSource else {
                 reply(buildStatusResponse(ok: false, error: "视频画面离线，无法截图。"))
                 return
@@ -2140,7 +2640,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             let saveImage: (CGImage?) -> Void = { [weak self] image in
                 guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
                 guard let image else { reply(self.buildStatusResponse(ok: false, error: "未能抓取当前视频帧。")); return }
-                ScreenTools.savePNGAsync(image, toExactURL: outURL) { [weak self] result in
+                let targetImage: CGImage
+                if let cropRect {
+                    guard let cropped = ScreenTools.crop(image, normalizedRect: cropRect) else {
+                        var res = self.buildStatusResponse(ok: false, error: ScreenToolsError.emptySelection.localizedDescription)
+                        res.frontmostAppBefore = frontBefore
+                        res.frontmostAppAfter = self.currentFrontmostApp()
+                        reply(res)
+                        return
+                    }
+                    targetImage = cropped
+                } else {
+                    targetImage = image
+                }
+                ScreenTools.savePNGAsync(targetImage, toExactURL: outURL) { [weak self] result in
                     guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
                     switch result {
                     case .success(let saved):
@@ -2148,6 +2661,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                         res.outputPath = saved.path
                         res.videoWidth = image.width
                         res.videoHeight = image.height
+                        res.outputWidth = targetImage.width
+                        res.outputHeight = targetImage.height
                         res.frontmostAppBefore = frontBefore
                         res.frontmostAppAfter = self.currentFrontmostApp()
                         reply(res)
@@ -2175,7 +2690,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         case "set":
             if let v = request.viewOnly, v != viewOnlyMode {
                 viewOnlyMode = v
-                if v { canvas?.releaseInput() }
+                if v {
+                    activeMouseCancel?()
+                    canvas?.releaseInput()
+                }
             }
             if let bg = request.backgroundControl {
                 defaults.set(bg, forKey: "backgroundControl")
@@ -2197,6 +2715,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     screenSession.resume()
                     canvas?.setFrozenImage(nil)
                 } else if let source = currentSource, let req = screenSession.beginFreeze(source) {
+                    activeMouseCancel?()
                     refresh()
                     capture.captureCurrentFrame { [weak self] image in
                         guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
@@ -2228,6 +2747,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             reply(res)
 
         case "reconnect-video":
+            activeMouseCancel?()
             switchingVideo = true
             invalidateScreen()
             refresh()
@@ -2242,6 +2762,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 reply(buildStatusResponse(ok: false, error: "尚未确认视频与串口配对，无法重连键鼠。"))
                 return
             }
+            activeMouseCancel?()
             manuallyDisconnected = false
             serial.setAutoConnectEnabled(true)
             serial.select(path)
@@ -2309,6 +2830,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private func shutdown(_ attempt: TerminationAttempt) {
         guard !shuttingDown else { return }
         shuttingDown = true
+        activeMouseCancel?()
         automationServer?.stop()
         automationServer = nil
         invalidateScreen()

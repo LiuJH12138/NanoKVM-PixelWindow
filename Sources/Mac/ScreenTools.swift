@@ -19,6 +19,12 @@ enum ScreenToolsError: LocalizedError {
     }
 }
 
+struct ScreenOCRResult: Equatable {
+    let text: String
+    let lines: [String]
+    let items: [AutomationOCRItem]
+}
+
 enum ScreenTools {
     private static let ocrQueue = DispatchQueue(label: "local.nanokvm.ocr", qos: .userInitiated)
     private static let ioQueue = DispatchQueue(label: "local.nanokvm.screenshot.io", qos: .userInitiated)
@@ -32,15 +38,25 @@ enum ScreenTools {
         return board.setString(text, forType: .string) ? .copied : .failed
     }
 
-    /// Crop a CGImage using a normalized top-left rectangle [0, 1].
-    static func crop(_ image: CGImage, normalizedRect: CGRect) -> CGImage? {
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        guard w > 0, h > 0 else { return nil }
+    /// Compute the exact integer pixel crop rectangle for a normalized top-left rect [0, 1].
+    static func cropPixelRect(imageWidth: Int, imageHeight: Int, normalizedRect: CGRect) -> CGRect? {
+        let w = CGFloat(imageWidth), h = CGFloat(imageHeight)
+        guard w > 0, h > 0,
+              normalizedRect.minX.isFinite, normalizedRect.minY.isFinite,
+              normalizedRect.width.isFinite, normalizedRect.height.isFinite,
+              normalizedRect.width > 0, normalizedRect.height > 0 else { return nil }
         let x = max(0, min(w - 1, (normalizedRect.minX * w).rounded(.down)))
         let y = max(0, min(h - 1, (normalizedRect.minY * h).rounded(.down)))
         let cw = max(1, min(w - x, (normalizedRect.width * w).rounded(.up)))
         let ch = max(1, min(h - y, (normalizedRect.height * h).rounded(.up)))
-        return image.cropping(to: CGRect(x: x, y: y, width: cw, height: ch))
+        return CGRect(x: x, y: y, width: cw, height: ch)
+    }
+
+    /// Crop a CGImage using a normalized top-left rectangle [0, 1].
+    static func crop(_ image: CGImage, normalizedRect: CGRect) -> CGImage? {
+        guard let rect = cropPixelRect(imageWidth: image.width, imageHeight: image.height,
+                                       normalizedRect: normalizedRect) else { return nil }
+        return image.cropping(to: rect)
     }
 
     private static func encodeImageRepresentations(_ image: CGImage) -> (png: Data, tiff: Data?)? {
@@ -132,11 +148,11 @@ enum ScreenTools {
         }
     }
 
-    /// Sort Vision observations (bottom-left normalized boxes) in top-to-bottom, left-to-right reading order
-    /// and join observations that share the same visual line.
-    static func assembleOCRLines(_ items: [(text: String, box: CGRect)]) -> String {
+    /// Group Vision observations (bottom-left normalized boxes) into visual rows in
+    /// top-to-bottom, left-to-right reading order.
+    private static func groupOCRRows(_ items: [(text: String, box: CGRect)]) -> [[(text: String, box: CGRect)]] {
         let nonEmpty = items.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !nonEmpty.isEmpty else { return "" }
+        guard !nonEmpty.isEmpty else { return [] }
         let sortedByY = nonEmpty.sorted { $0.box.midY > $1.box.midY }
         var rows: [[(text: String, box: CGRect)]] = []
         for item in sortedByY {
@@ -150,11 +166,42 @@ enum ScreenTools {
             }
             rows.append([item])
         }
+        return rows.map { $0.sorted { $0.box.minX < $1.box.minX } }
+    }
+
+    /// Sort Vision observations (bottom-left normalized boxes) in top-to-bottom, left-to-right reading order
+    /// and join observations that share the same visual line.
+    static func assembleOCRLines(_ items: [(text: String, box: CGRect)]) -> String {
+        let rows = groupOCRRows(items)
+        guard !rows.isEmpty else { return "" }
         return rows.map { row in
-            row.sorted { $0.box.minX < $1.box.minX }
-                .map(\.text)
-                .joined(separator: " ")
+            row.map(\.text).joined(separator: " ")
         }.joined(separator: "\n")
+    }
+
+    /// Assemble full text, lines, and structured full-frame bounding boxes from Vision observations.
+    static func assembleOCRResult(_ observations: [(text: String, box: CGRect)],
+                                  imageWidth: Int, imageHeight: Int,
+                                  cropPixelRect: CGRect? = nil) -> ScreenOCRResult {
+        let rows = groupOCRRows(observations)
+        guard !rows.isEmpty else {
+            return ScreenOCRResult(text: "", lines: [], items: [])
+        }
+        let lines = rows.map { row in
+            row.map(\.text).joined(separator: " ")
+        }
+        let items = rows.flatMap { row in
+            row.map { obs in
+                AutomationProtocol.convertVisionBox(
+                    text: obs.text,
+                    visionBox: obs.box,
+                    fullWidth: imageWidth,
+                    fullHeight: imageHeight,
+                    cropPixelRect: cropPixelRect
+                )
+            }
+        }
+        return ScreenOCRResult(text: lines.joined(separator: "\n"), lines: lines, items: items)
     }
 
     /// Upscale small 1x capture crops so Apple Vision detects isolated single-character
@@ -179,15 +226,29 @@ enum ScreenTools {
 
     static func recognizeText(in image: CGImage, normalizedCrop: CGRect? = nil,
                               completion: @escaping @MainActor (Result<String, Error>) -> Void) {
+        recognizeTextDetailed(in: image, normalizedCrop: normalizedCrop) { result in
+            completion(result.map(\.text))
+        }
+    }
+
+    static func recognizeTextDetailed(in image: CGImage, normalizedCrop: CGRect? = nil,
+                                      completion: @escaping @MainActor (Result<ScreenOCRResult, Error>) -> Void) {
+        let fullWidth = image.width
+        let fullHeight = image.height
         let target: CGImage
+        let appliedCropRect: CGRect?
         if let normalizedCrop {
-            guard let cropped = crop(image, normalizedRect: normalizedCrop) else {
+            guard let pixelRect = cropPixelRect(imageWidth: fullWidth, imageHeight: fullHeight,
+                                                normalizedRect: normalizedCrop),
+                  let cropped = image.cropping(to: pixelRect) else {
                 DispatchQueue.main.async { completion(.failure(ScreenToolsError.emptySelection)) }
                 return
             }
             target = cropped
+            appliedCropRect = pixelRect
         } else {
             target = image
+            appliedCropRect = nil
         }
         ocrQueue.async {
             let prepared = preparedForOCR(target)
@@ -201,14 +262,15 @@ enum ScreenTools {
             do {
                 try handler.perform([request])
                 let observations = request.results ?? []
-                let items: [(String, CGRect)] = observations.compactMap { obs in
+                let rawItems: [(String, CGRect)] = observations.compactMap { obs in
                     guard let candidate = obs.topCandidates(1).first else { return nil }
                     return (candidate.string, obs.boundingBox)
                 }
-                let text = assembleOCRLines(items)
+                let assembled = assembleOCRResult(rawItems, imageWidth: fullWidth, imageHeight: fullHeight,
+                                                  cropPixelRect: appliedCropRect)
                 DispatchQueue.main.async {
-                    if text.isEmpty { completion(.failure(ScreenToolsError.noTextFound)) }
-                    else { completion(.success(text)) }
+                    if assembled.text.isEmpty { completion(.failure(ScreenToolsError.noTextFound)) }
+                    else { completion(.success(assembled)) }
                 }
             } catch {
                 DispatchQueue.main.async { completion(.failure(error)) }

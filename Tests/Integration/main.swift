@@ -35,8 +35,8 @@ private func keyboard(_ modifier: UInt8 = 0, _ key: UInt8 = 0) -> [UInt8] {
     frame(2, [modifier, 0, key, 0, 0, 0, 0, 0])
 }
 
-private func mouse(_ buttons: UInt8 = 0, x: UInt16 = 2048, y: UInt16 = 2048) -> [UInt8] {
-    frame(4, [2, buttons, UInt8(x & 255), UInt8(x >> 8), UInt8(y & 255), UInt8(y >> 8), 0])
+private func mouse(_ buttons: UInt8 = 0, x: UInt16 = 2048, y: UInt16 = 2048, wheel: Int8 = 0) -> [UInt8] {
+    frame(4, [2, buttons, UInt8(x & 255), UInt8(x >> 8), UInt8(y & 255), UInt8(y >> 8), UInt8(bitPattern: wheel)])
 }
 
 private let keyACK = frame(0x82, [0])
@@ -206,6 +206,7 @@ enum IntegrationChecks {
         try MainActor.assumeIsolated { try exitTimeout() }
         try transfers()
         try MainActor.assumeIsolated { try canvasInput() }
+        try automationMouseWireFrames()
         try MainActor.assumeIsolated { try AudioLifecycleChecks.runAll() }
         print(String(format: "Integration checks passed in %.3f s", uptime - start))
     }
@@ -359,6 +360,59 @@ enum IntegrationChecks {
         for _ in 0..<23 { canvas.scrollWheel(with: changed) }
         try check(canvas.magnificationScale == 1.5, "precise zoom threshold")
         print("PASS frozen aspect rejects black bars, interrupted Option scroll resets its threshold")
+    }
+
+    private static func automationMouseWireFrames() throws {
+        let serial = KVMSerial(discovery: VirtualPorts().discovery)
+        let peer = try Peer(serial)
+        defer { peer.unplug() }
+        try peer.handshake(serial)
+
+        // Default lastPointer before any mouse input is screen center (2048, 2048).
+        try check(serial.lastPointer == AbsoluteMouseReport(x: 2048, y: 2048, buttons: 0), "initial lastPointer not center")
+
+        // Ctrl+Left click at pixel (480, 270) on 1920x1080 -> HID (1024, 1024).
+        let pt = try AutomationProtocol.resolveMouseCoordinate(x: 480, y: 270, normalized: false, videoWidth: 1920, videoHeight: 1080).get()
+        let mods = try AutomationProtocol.parseMouseModifiers(["ctrl"]).get()
+        let clickSteps = try AutomationProtocol.buildClickSteps(at: pt, button: .left, count: 1, modifiers: mods).get()
+        for step in clickSteps {
+            switch step {
+            case .keyboard(let report):
+                serial.keyboard(report.modifiers, report.keys)
+            case .mouse(let report, let motion):
+                serial.sendMouseReport(report, motion: motion)
+            case .delayMs:
+                break
+            }
+        }
+        try peer.expect(keyboard(1, 0))
+        try peer.send(keyACK)
+        try peer.expect(mouse(0, x: 1024, y: 1024))
+        try peer.send(mouseACK)
+        try peer.expect(mouse(1, x: 1024, y: 1024))
+        try peer.send(mouseACK)
+        try peer.expect(mouse(0, x: 1024, y: 1024))
+        try peer.send(mouseACK)
+        try peer.expect(keyboard(0, 0))
+        try peer.send(keyACK)
+        try wait("click wire drain") { serial.snapshot.queuedFrames == 0 }
+        try check(serial.lastPointer == AbsoluteMouseReport(x: 1024, y: 1024, buttons: 0),
+                  "lastPointer not updated after click: \(serial.lastPointer)")
+
+        // Coordinate-less scroll reuses lastPointer (1024, 1024) and sends negative wheel byte.
+        let current = serial.lastPointer
+        let scrollPoint = AutomationMousePoint(
+            normX: Double(current.x) / 4095.0, normY: Double(current.y) / 4095.0,
+            hidX: current.x, hidY: current.y
+        )
+        let scrollSteps = try AutomationProtocol.buildScrollSteps(at: scrollPoint, moveFirst: false, delta: -3, repeatCount: 1).get()
+        for step in scrollSteps {
+            if case .mouse(let report, let motion) = step { serial.sendMouseReport(report, motion: motion) }
+        }
+        try peer.expect(mouse(0, x: 1024, y: 1024, wheel: -3))
+        try peer.send(mouseACK)
+        try wait("scroll wire drain") { serial.snapshot.queuedFrames == 0 }
+        print("PASS automation Ctrl+click & coordinate-less scroll CH9329 wire sequence")
     }
 
     private static func pairedHotplug() throws {

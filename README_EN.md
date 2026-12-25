@@ -183,19 +183,37 @@ Written in pure **Swift** using native Apple frameworks (`AppKit`, `AVFoundation
 <details>
 <summary><strong>Zero-Interrupt Local Automation CLI (<code>nanokvm-ctl</code>)</strong></summary>
 
-Bundled inside `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`, talking over a strictly owner-only (`0700` dir, `0600` socket, `getpeereid` UID check) local Unix domain socket — zero foreground focus steal, zero modal alerts, zero clipboard mutation:
+Bundled inside `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`, talking over a strictly owner-only (`0700` dir, `0600` socket, `getpeereid` UID check) local Unix domain socket — giving scripts and AI agents a complete keyboard + mouse + vision closed loop with zero foreground focus steal, zero modal alerts, and zero clipboard mutation:
 
 ```sh
 CTL="/Applications/NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl"
 
-"$CTL" status                                                   # Live JSON telemetry & frontmost app
+# Telemetry & offline vision
+"$CTL" status                                                   # Live JSON telemetry, resolution & frontmost app
+"$CTL" ocr --region 0.0,0.05,0.6,0.4 --boxes                    # Offline Vision OCR (--boxes adds full-frame norm/pixel rects & centers cx,cy)
+"$CTL" screenshot --out /tmp/kvm.png --region 0.1,0.1,0.5,0.5   # 1:1 lossless raw frame PNG (optional normalized --region crop)
+
+# Direct CH9329 HID mouse control (raw frame pixels 0..<W, 0..<H by default; --norm for 0..1 top-left)
+"$CTL" move --x 960 --y 540                                     # Move pointer (optional --norm)
+"$CTL" click --x 576 --y 567 --button left --count 1            # Left/right/middle click (--count 1|2|3; --modifiers allows ctrl,shift,alt only)
+"$CTL" double-click --x 576 --y 567                             # Alias for click --count 2
+"$CTL" right-click --x 576 --y 567                              # Alias for click --button right
+"$CTL" drag --from-x 200 --from-y 300 --to-x 600 --to-y 300 --steps 12 --duration-ms 200
+"$CTL" scroll --delta -3 --repeat 2                             # Positive=up, negative=down (omitting --x/--y scrolls at current pointer / center)
+
+# Keyboard input & chords
 printf '%s' 'C:\Temp\a=1+2' | "$CTL" type-text --wait --stdin   # Single/multiline ASCII typing (--multiline)
 "$CTL" press-key a --modifiers ctrl                             # Direct USB HID key chord (including equal)
 "$CTL" send-combo win-d                                         # All 12 built-in special key combos
-"$CTL" ocr --region 0.0,0.05,0.6,0.4                            # Offline Vision OCR straight to JSON stdout
-"$CTL" screenshot --out /tmp/kvm.png                            # 1:1 lossless raw frame PNG to file
-"$CTL" set --freeze on --view-only off --zoom 1.0               # Silent state & view toggles
+
+# Single-call action + delay + observation loop (all keyboard/mouse commands; default 150ms delay, max 10000ms)
+"$CTL" click --x 576 --y 567 --after-delay-ms 200 --after-screenshot /tmp/after.png --after-ocr --boxes --after-region 0.1,0.1,0.8,0.8
+
+# Silent state & view toggles
+"$CTL" set --freeze on --view-only off --zoom 1.0
 ```
+
+> Mouse commands strictly honor `viewOnly`, `frozen`, and serial pairing, forbid `Win`/`Command` click modifiers, and always release buttons and modifiers on completion or interruption.
 
 </details>
 
