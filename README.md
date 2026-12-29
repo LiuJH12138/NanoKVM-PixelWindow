@@ -188,37 +188,50 @@
 <details>
 <summary><strong>零打扰本地自动化 CLI（<code>nanokvm-ctl</code>）</strong></summary>
 
-应用内置了仅当前用户可访问（目录 `0700`、Unix Socket `0600`、`getpeereid` 同 UID 校验）的本地控制工具 `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`，适合脚本或 AI Agent 在**不抢占 Mac 前台焦点、不弹出模态框、不触碰用户剪贴板**的前提下完成完整的键鼠 + 视觉闭环操控：
+应用内置了仅当前用户可访问（目录 `0700`、Unix Socket `0600`、`getpeereid` 同 UID 校验）的本地控制工具 `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`，适合脚本或 AI Agent 在**不抢占 Mac 前台焦点、不弹出模态框、不触碰用户剪贴板**的前提下完成完整的键鼠 + 视觉 + 中转 U 盘闭环操控：
 
 ```sh
 CTL="/Applications/NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl"
 
-# 状态观测与离线视觉读取
-"$CTL" status                                                   # 实时 JSON 状态、分辨率与前台应用观测
-"$CTL" ocr --region 0.0,0.05,0.6,0.4 --boxes                    # 离线 Vision OCR（--boxes 输出整帧归一化/像素边界框及中心 cx,cy）
-"$CTL" screenshot --out /tmp/kvm.png --region 0.1,0.1,0.5,0.5   # 1:1 原始帧 PNG 无损截图（可选 --region 归一化裁剪）
+# 一键安装到 PATH（默认 ~/.local/bin/nanokvm-ctl，安装后可直接用 nanokvm-ctl）
+"$CTL" install-cli
+
+# 状态观测、就绪等待与离线视觉读取
+"$CTL" status                                                   # 实时 JSON 状态（含 macScreenLocked/measuredFPS/lastFrameAgeMs/人机协同/U盘状态）
+"$CTL" wait-ready --timeout-ms 5000                             # 等待视频与串口均就绪
+"$CTL" wait-change --region-px 0,0,960,540 --timeout-ms 5000 --after-screenshot /tmp/changed.jpg --max-dim 960 --format jpeg
+"$CTL" wait-stable --stable-ms 450 --after-ocr --level fast --boxes
+"$CTL" ocr --region 100,100,800,400 --boxes --level fast        # 支持 0..1 归一化或 >1 像素区域，--level fast|accurate
+"$CTL" screenshot -o /tmp/kvm.jpg --region-px 0,0,960,540 --max-dim 960 --format jpeg --quality 0.8
 
 # 原生 CH9329 HID 鼠标控制（默认原始视频帧像素坐标 0..<W, 0..<H；加 --norm 用 0..1 归一化坐标）
-"$CTL" move --x 960 --y 540                                     # 移动指针（支持 --norm）
+"$CTL" move --x 960 --y 540 --quiet                             # --quiet/--compact 成功时仅输出精简结果 JSON
 "$CTL" click --x 576 --y 567 --button left --count 1            # 左/右/中键单击、多击（--count 1|2|3，--modifiers 仅允许 ctrl,shift,alt）
 "$CTL" double-click --x 576 --y 567                             # 双击快捷别名（等价 click --count 2）
 "$CTL" right-click --x 576 --y 567                              # 右键快捷别名（等价 click --button right）
 "$CTL" drag --from-x 200 --from-y 300 --to-x 600 --to-y 300 --steps 12 --duration-ms 200
 "$CTL" scroll --delta -3 --repeat 2                             # 滚轮（正数向上、负数向下；省略 --x/--y 时在当前指针位置/默认画面中心滚动）
 
-# 键盘输入与组合键
-printf '%s' 'C:\Temp\a=1+2' | "$CTL" type-text --wait --stdin   # 单行/多行 ASCII 逐字键入（可 --multiline）
+# 键盘输入、独立修饰键、纯硬件中文直输与多步批处理
+printf '%s' 'C:\Temp\a=1+2' | "$CTL" type-text --wait --stdin   # 高速 ASCII 逐字键入（支持 --multiline）
+printf '%s' '中文测试，Hello 123！' | "$CTL" type-text --unicode --wait --stdin  # 无 U 盘纯硬件 Alt+小键盘 GBK/CP936 中文直输（仅限简体中文 CP936 系统区域 Windows，自动切 NumLock 并复原）
+printf '%s' '你好，世界！' | "$CTL" type-pinyin --wait --stdin   # macOS 原生 CFStringTransform 拼音直输（英文系统区域 Windows + 微软拼音输入法可用）
+"$CTL" press-key shift                                          # 支持独立敲击安全修饰键（shift/lshift/rshift/ctrl/alt，如 Windows IME 切换）
 "$CTL" press-key a --modifiers ctrl                             # 精确 USB HID 快捷键（含 equal 等）
-"$CTL" send-combo win-d                                         # 12 项系统特殊组合键
+"$CTL" send-combo win-space                                     # 12 项系统组合键 + win-space / ctrl-space / alt-shift / win-r
+"$CTL" batch --json '[{"command":"click","x":500,"y":300},{"command":"wait-stable","stableMs":400},{"command":"screenshot","outputPath":"/tmp/res.jpg","maxDim":960,"imageFormat":"jpeg"}]'
 
-# 动作 + 等待 + 截图/OCR 一步闭环（支持所有键鼠交互命令，默认等待 150ms，范围 0..10000ms）
-"$CTL" click --x 576 --y 567 --after-delay-ms 200 --after-screenshot /tmp/after.png --after-ocr --boxes --after-region 0.1,0.1,0.8,0.8
+# 中转 U 盘 CLI（长中文 / 大文件无损跨端传输）
+"$CTL" usb-status
+printf '%s' '长段中文内容' | "$CTL" usb-send-text --stdin --filename note.txt
+"$CTL" usb-send-files /path/to/file1 /path/to/folder
+"$CTL" usb-eject
 
 # 静默视图与防护状态切换
 "$CTL" set --freeze on --view-only off --zoom 1.0
 ```
 
-> 鼠标命令严格遵守 `viewOnly`、`frozen` 与串口配对状态，拒绝附带 `Win`/`Command` 修饰键，并在结束或状态变化中断时自动释放鼠标按键与修饰键。
+> 安全防护：鼠标命令严格遵守 `viewOnly`、`frozen` 与串口配对状态并禁止 `Win`/`Command` 点击修饰键；Mac 处于锁屏态时默认阻止盲操作（可查 `macScreenLocked` 或显式传 `--allow-locked`）；`type-text --unicode`（`--mode alt-gbk`）适用于简体中文 Windows CP936 原生/标准输入框（不支持超出 GBK 范围的 Emoji，个别非标准 Web/Electron 控件或非 CP936 环境建议改用 `usb-send-text`）。
 
 </details>
 

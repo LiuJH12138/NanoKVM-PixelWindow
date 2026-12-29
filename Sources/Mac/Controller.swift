@@ -261,8 +261,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var typingCompletionWaiter: ((TextTypingResult) -> Void)?
     private var lastTypingStatus: AutomationTypingStatus?
     private var automationServer: AutomationServer?
+    private var appNapActivity: NSObjectProtocol?
     private var mouseActionInFlight = false
     private var activeMouseCancel: (() -> Void)?
+    private var lastManualInputNs: UInt64 = 0
+    private var lastAutomationNs: UInt64 = 0
     private var cancelling = false
     private var pixels = CGSize(width: 1920, height: 1080)
     private var zoom: CGFloat = 1
@@ -330,6 +333,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         center.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         center.addObserver(self, selector: #selector(menuEnded(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
         #if !PIXELWINDOW_TEST_RUNNER
+        appNapActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "NanoKVM live HDMI video capture and low-latency HID automation"
+        )
         let server = AutomationServer { [weak self] request, reply in
             guard let self else {
                 reply(AutomationResponse(ok: false, error: "应用已退出。"))
@@ -338,6 +345,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             self.handleAutomationRequest(request, reply: reply)
         }
         if server.start() { automationServer = server }
+        // Warm up Vision OCR CoreML models on a low-priority background queue so the
+        // first CLI OCR call never hits cold-start timeout.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self, !self.exitPending, !self.shuttingDown else { return }
+            ScreenTools.warmUpOCR()
+        }
         #endif
         createWindowIfPossible()
     }
@@ -438,6 +451,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
         canvas.onRegionCancelled = { [weak self] in
             self?.cancelOCRSelection()
+        }
+        canvas.onManualInput = { [weak self] in
+            self?.lastManualInputNs = DispatchTime.now().uptimeNanoseconds
         }
 
         window.contentView = canvas
@@ -1811,9 +1827,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     @discardableResult
     private func startTyping(_ text: String, allowMultiline: Bool, isSecret: Bool = false,
                              silentCompletion: Bool = false,
+                             ledCheckInterval: Int = 1, coalesceShift: Bool = false,
+                             mode: TextTypingMode = .ascii,
                              onResult: ((TextTypingResult) -> Void)? = nil) -> String? {
         guard typing == nil, canvas?.routesInput == true else { return nil }
-        let total = allowMultiline ? TextTyper.summarize(text).normalizedByteCount : text.utf8.count
+        let total = allowMultiline ? TextTyper.summarize(text).normalizedByteCount : text.unicodeScalars.count
         let jobId = UUID().uuidString.lowercased()
         typingIsSecret = isSecret
         typingSilent = silentCompletion
@@ -1826,7 +1844,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             isSecret: isSecret, error: nil
         )
         refresh()
-        serial.startTypingASCII(text, allowMultiline: allowMultiline, onProgress: { [weak self] progress in
+        serial.startTypingASCII(text, allowMultiline: allowMultiline,
+                                ledCheckInterval: ledCheckInterval, coalesceShift: coalesceShift,
+                                mode: mode, onProgress: { [weak self] progress in
             guard let self, self.typing != nil else { return }
             self.typing = progress
             self.lastTypingStatus = AutomationTypingStatus(
@@ -1913,6 +1933,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         )
     }
 
+    private func isMacScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool, locked { return true }
+        if let onConsole = dict["kCGSSessionOnConsoleKey"] as? Bool, !onConsole { return true }
+        return false
+    }
+
     private func buildStatusResponse(ok: Bool = true, error: String? = nil) -> AutomationResponse {
         let info = Bundle.main.infoDictionary
         let routing: String
@@ -1921,6 +1948,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         } else {
             routing = "窗口未初始化"
         }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let liveTelemetry = capture.telemetry()
+        let locked = isMacScreenLocked()
+        let visible = window?.isVisible == true && window?.isMiniaturized == false && !NSApp.isHidden
         var res = AutomationResponse(ok: ok, error: error)
         res.version = info?["CFBundleShortVersionString"] as? String
         res.build = info?["CFBundleVersion"] as? String
@@ -1930,6 +1961,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         res.videoWidth = Int(pixels.width)
         res.videoHeight = Int(pixels.height)
         res.videoMetrics = metrics?.summary
+        res.measuredFPS = liveTelemetry.measuredFPS
+        res.lastFrameAgeMs = liveTelemetry.lastFrameAgeMs
+        res.macScreenLocked = locked
+        res.windowVisible = visible
         res.serialPhase = "\(keyboard.phase)"
         res.serialPath = pairing.path(for: video) ?? keyboard.activePath
         res.targetAttached = keyboard.targetAttached
@@ -1942,9 +1977,186 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         res.mappingMode = keyboardMappingMode.rawValue
         res.suppressedBackgroundWinClicks = canvas?.suppressedBackgroundWinClickCount ?? 0
         res.suppressedBackgroundSoloWinTaps = canvas?.suppressedSoloCommandTapCount ?? 0
+        if lastManualInputNs > 0 && now >= lastManualInputNs {
+            res.lastManualInputAgeMs = Int((now - lastManualInputNs) / 1_000_000)
+        }
+        if lastAutomationNs > 0 && now >= lastAutomationNs {
+            res.lastAutomationAgeMs = Int((now - lastAutomationNs) / 1_000_000)
+        }
+        res.mouseActionInFlight = mouseActionInFlight
+        res.lastMousePx = AutomationProtocol.pixelPoint(
+            for: serial.lastPointer, videoWidth: Int(pixels.width), videoHeight: Int(pixels.height)
+        )
         res.frontmostApp = currentFrontmostApp()
         res.typing = currentTypingSnapshot()
+        if let usb = transfer?.cachedAutomationStatus {
+            res.usb = usb
+        }
         return res
+    }
+
+    private func captureFrameForAutomation(
+        minTimestampNs: UInt64 = 0,
+        maxCacheAgeMs: Int = 0,
+        timeoutSeconds: TimeInterval = 1.8,
+        retryOnSameDeviceReconnect: Bool = true,
+        completion: @escaping @MainActor (Result<CGImage, AutomationValidationError>) -> Void
+    ) {
+        if minTimestampNs == 0, let frozenImage = screenSession.image {
+            completion(.success(frozenImage))
+            return
+        }
+        guard let source = currentSource else {
+            completion(.failure(AutomationValidationError("视频流离线或正在重连，无法获取画面（可稍后重试或调用 wait-ready）。")))
+            return
+        }
+        capture.captureCurrentFrame(
+            timeoutSeconds: timeoutSeconds,
+            minTimestampNs: minTimestampNs,
+            maxCacheAgeMs: maxCacheAgeMs,
+            allowCacheFallback: minTimestampNs == 0
+        ) { [weak self] image in
+            guard let self else {
+                completion(.failure(AutomationValidationError("应用已退出。")))
+                return
+            }
+            if let image {
+                if let nowSource = self.currentSource, nowSource.deviceID != source.deviceID {
+                    completion(.failure(AutomationValidationError("视频设备已切换，已放弃旧帧。")))
+                    return
+                }
+                completion(.success(image))
+                return
+            }
+            // Distinguish physical device switch vs transient same-device reconnect vs timeout.
+            if let nowSource = self.currentSource {
+                if nowSource.deviceID != source.deviceID {
+                    completion(.failure(AutomationValidationError("视频设备已切换，已放弃旧帧。")))
+                    return
+                }
+                if nowSource.videoGeneration != source.videoGeneration && retryOnSameDeviceReconnect {
+                    self.captureFrameForAutomation(
+                        minTimestampNs: minTimestampNs, maxCacheAgeMs: 0,
+                        timeoutSeconds: timeoutSeconds, retryOnSameDeviceReconnect: false,
+                        completion: completion
+                    )
+                    return
+                }
+                completion(.failure(AutomationValidationError("未能抓取当前视频帧（采集流瞬时抖动或超时，请重试）。")))
+            } else {
+                completion(.failure(AutomationValidationError("视频流短暂中断，正在自动重连（可稍后重试或调用 wait-ready）。")))
+            }
+        }
+    }
+
+    private func executeObservationOnFrame(
+        image: CGImage,
+        observation: AutomationPostObservation,
+        allowWhenLocked: Bool,
+        completion: @escaping @MainActor (_ ok: Bool, _ error: String?, _ decorate: @escaping (inout AutomationResponse) -> Void) -> Void
+    ) {
+        let isBlack = ScreenTools.isBlackFrame(image)
+        if isBlack && isMacScreenLocked() && !allowWhenLocked {
+            completion(false, "本机 Mac 处于锁屏状态，采集画面为纯黑帧（解锁后重试，或显式传 --allow-locked）。") { res in
+                res.videoWidth = image.width
+                res.videoHeight = image.height
+                res.frameBlack = true
+            }
+            return
+        }
+        let cropRect: CGRect?
+        if let region = observation.region {
+            switch region.resolveNormalizedRect(videoWidth: image.width, videoHeight: image.height) {
+            case .success(let rect): cropRect = rect
+            case .failure(let err):
+                completion(false, err.message) { res in
+                    res.videoWidth = image.width
+                    res.videoHeight = image.height
+                    res.frameBlack = isBlack
+                }
+                return
+            }
+        } else {
+            cropRect = nil
+        }
+
+        var pending = (observation.screenshotPath != nil ? 1 : 0) + (observation.runOCR ? 1 : 0)
+        var savedInfo: SavedImageInfo?
+        var ocrText: String?
+        var ocrLines: [String]?
+        var ocrItems: [AutomationOCRItem]?
+        var ocrEmpty: Bool?
+        var errors: [String] = []
+
+        @MainActor func maybeFinish() {
+            pending -= 1
+            guard pending == 0 else { return }
+            let ok = errors.isEmpty
+            let err = errors.isEmpty ? nil : errors.joined(separator: "；")
+            completion(ok, err) { res in
+                res.videoWidth = image.width
+                res.videoHeight = image.height
+                res.frameBlack = isBlack
+                if let savedInfo {
+                    res.outputPath = savedInfo.url.path
+                    res.outputWidth = savedInfo.width
+                    res.outputHeight = savedInfo.height
+                    res.outputFormat = savedInfo.format.rawValue
+                }
+                if let ocrText {
+                    res.text = ocrText
+                    res.lines = ocrLines
+                    res.empty = ocrEmpty
+                    if observation.includeBoxes {
+                        res.items = ocrItems ?? []
+                    }
+                }
+            }
+        }
+
+        if let shotPath = observation.screenshotPath {
+            let targetImage: CGImage? = cropRect.map { ScreenTools.crop(image, normalizedRect: $0) } ?? image
+            if let targetImage {
+                let outURL = URL(fileURLWithPath: shotPath)
+                ScreenTools.saveImageAsync(
+                    targetImage, toExactURL: outURL,
+                    format: observation.imageFormat,
+                    quality: observation.imageQuality,
+                    maxDimension: observation.maxDim
+                ) { result in
+                    switch result {
+                    case .success(let info): savedInfo = info
+                    case .failure(let error): errors.append("后置截图失败：\(error.localizedDescription)")
+                    }
+                    maybeFinish()
+                }
+            } else {
+                errors.append(ScreenToolsError.emptySelection.localizedDescription)
+                maybeFinish()
+            }
+        }
+
+        if observation.runOCR {
+            ScreenTools.recognizeTextDetailed(in: image, normalizedCrop: cropRect, level: observation.ocrLevel) { result in
+                switch result {
+                case .success(let detailed):
+                    ocrText = detailed.text
+                    ocrLines = detailed.lines
+                    ocrEmpty = false
+                    if observation.includeBoxes { ocrItems = detailed.items }
+                case .failure(let error):
+                    if let toolErr = error as? ScreenToolsError, toolErr == .noTextFound {
+                        ocrText = ""
+                        ocrLines = []
+                        ocrEmpty = true
+                        if observation.includeBoxes { ocrItems = [] }
+                    } else {
+                        errors.append("后置 OCR 失败：\(error.localizedDescription)")
+                    }
+                }
+                maybeFinish()
+            }
+        }
     }
 
     private func executeAutomationMouseSteps(
@@ -2040,6 +2252,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         _ observation: AutomationPostObservation,
         frontBefore: AutomationFrontmostApp,
         startTime: UInt64,
+        actionCompletedNs: UInt64,
+        allowWhenLocked: Bool = false,
         configure: @escaping @MainActor (inout AutomationResponse) -> Void = { _ in },
         reply: @escaping @Sendable (AutomationResponse) -> Void
     ) {
@@ -2071,113 +2285,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 sendFinal(true)
                 return
             }
-            guard let source = self.currentSource else {
-                sendFinal(false, error: "动作已执行，但视频画面离线，无法执行后置观测。")
-                return
-            }
-            let cropRect = observation.region?.cgRect
-            let handleFrame: @MainActor (CGImage?) -> Void = { [weak self] image in
-                guard self != nil else {
-                    reply(AutomationResponse(ok: false, error: "应用已退出。"))
-                    return
-                }
-                guard let image else {
-                    sendFinal(false, error: "动作已执行，但未能抓取后置观测视频帧。")
-                    return
-                }
-                var pending = (observation.screenshotPath != nil ? 1 : 0) + (observation.runOCR ? 1 : 0)
-                var savedPath: String?
-                var outWidth: Int?
-                var outHeight: Int?
-                var ocrText: String?
-                var ocrLines: [String]?
-                var ocrItems: [AutomationOCRItem]?
-                var errors: [String] = []
-
-                @MainActor func maybeFinish() {
-                    pending -= 1
-                    guard pending == 0 else { return }
-                    let ok = errors.isEmpty
-                    let err = errors.isEmpty ? nil : errors.joined(separator: "；")
-                    sendFinal(ok, error: err) { res in
-                        res.videoWidth = image.width
-                        res.videoHeight = image.height
-                        if let savedPath {
-                            res.outputPath = savedPath
-                            res.outputWidth = outWidth
-                            res.outputHeight = outHeight
-                        }
-                        if let ocrText {
-                            res.text = ocrText
-                            res.lines = ocrLines
-                            if observation.includeBoxes {
-                                res.items = ocrItems ?? []
-                            }
-                        }
+            // Wait for a fresh frame captured strictly after the action finished (1.8s timeout).
+            self.captureFrameForAutomation(minTimestampNs: actionCompletedNs, maxCacheAgeMs: 0, timeoutSeconds: 1.8) { result in
+                switch result {
+                case .success(let image):
+                    self.executeObservationOnFrame(image: image, observation: observation, allowWhenLocked: allowWhenLocked) { ok, err, decorate in
+                        sendFinal(ok, error: err, decorate: decorate)
                     }
-                }
-
-                if let shotPath = observation.screenshotPath {
-                    let targetImage: CGImage?
-                    if let cropRect {
-                        targetImage = ScreenTools.crop(image, normalizedRect: cropRect)
-                    } else {
-                        targetImage = image
-                    }
-                    if let targetImage {
-                        let outURL = URL(fileURLWithPath: shotPath)
-                        ScreenTools.savePNGAsync(targetImage, toExactURL: outURL) { result in
-                            switch result {
-                            case .success(let saved):
-                                savedPath = saved.path
-                                outWidth = targetImage.width
-                                outHeight = targetImage.height
-                            case .failure(let error):
-                                errors.append("后置截图失败：\(error.localizedDescription)")
-                            }
-                            maybeFinish()
-                        }
-                    } else {
-                        errors.append(ScreenToolsError.emptySelection.localizedDescription)
-                        maybeFinish()
-                    }
-                }
-
-                if observation.runOCR {
-                    ScreenTools.recognizeTextDetailed(in: image, normalizedCrop: cropRect) { result in
-                        switch result {
-                        case .success(let detailed):
-                            ocrText = detailed.text
-                            ocrLines = detailed.lines
-                            if observation.includeBoxes { ocrItems = detailed.items }
-                        case .failure(let error):
-                            if let toolErr = error as? ScreenToolsError, toolErr == .noTextFound {
-                                // Action succeeded; empty post-action OCR region is a valid observation.
-                                ocrText = ""
-                                ocrLines = []
-                                if observation.includeBoxes { ocrItems = [] }
-                            } else {
-                                errors.append("后置 OCR 失败：\(error.localizedDescription)")
-                            }
-                        }
-                        maybeFinish()
-                    }
-                }
-            }
-
-            if let image = self.screenSession.image {
-                handleFrame(image)
-            } else {
-                self.capture.captureCurrentFrame { [weak self] image in
-                    guard let self else {
-                        reply(AutomationResponse(ok: false, error: "应用已退出。"))
-                        return
-                    }
-                    guard self.currentSource == source else {
-                        sendFinal(false, error: "动作已执行，但视频设备已变更，已放弃旧帧。")
-                        return
-                    }
-                    handleFrame(image)
+                case .failure(let err):
+                    sendFinal(false, error: "动作已执行，但\(err.message)")
                 }
             }
         }
@@ -2191,6 +2307,248 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
     }
 
+    private func checkLockScreenGuard(for request: AutomationRequest) -> String? {
+        guard isMacScreenLocked(), request.allowWhenLocked != true else { return nil }
+        return "本机 Mac 处于锁屏状态，视频画面不可用，已阻止盲操作（请解锁 Mac 后重试，或显式传 --allow-locked）。"
+    }
+
+    private func handleVisualWait(
+        request: AutomationRequest,
+        modeStable: Bool,
+        observation: AutomationPostObservation,
+        frontBefore: AutomationFrontmostApp,
+        startTime: UInt64,
+        reply: @escaping @Sendable (AutomationResponse) -> Void
+    ) {
+        let timeoutMs = request.timeoutMs ?? AutomationProtocol.defaultWaitTimeoutMs
+        let pollMs = request.pollMs ?? AutomationProtocol.defaultPollMs
+        let stableMs = request.stableMs ?? AutomationProtocol.defaultStableMs
+        let threshold = request.threshold ?? AutomationProtocol.defaultDiffThreshold
+        let allowLocked = request.allowWhenLocked == true
+        let deadlineNs = startTime + UInt64(timeoutMs) * 1_000_000
+
+        func replyWait(_ ok: Bool, error: String? = nil, changed: Bool? = nil, stable: Bool? = nil,
+                       diffScore: Double? = nil, finalImage: CGImage? = nil) {
+            let decorateBase: @MainActor (inout AutomationResponse) -> Void = { res in
+                res.changed = changed
+                res.stable = stable
+                res.diffScore = diffScore
+            }
+            if ok, observation.needsFrame, let finalImage {
+                self.executeObservationOnFrame(image: finalImage, observation: observation, allowWhenLocked: allowLocked) { obsOK, obsErr, obsDecorate in
+                    var res = self.buildStatusResponse(ok: obsOK, error: obsErr)
+                    decorateBase(&res)
+                    obsDecorate(&res)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                }
+            } else {
+                var res = self.buildStatusResponse(ok: ok, error: error)
+                decorateBase(&res)
+                res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                res.frontmostAppBefore = frontBefore
+                res.frontmostAppAfter = self.currentFrontmostApp()
+                reply(res)
+            }
+        }
+
+        if let lockErr = checkLockScreenGuard(for: request) {
+            replyWait(false, error: lockErr)
+            return
+        }
+
+        captureFrameForAutomation(minTimestampNs: 0, maxCacheAgeMs: 120, timeoutSeconds: 1.8) { [weak self] initialResult in
+            guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+            let baseImage: CGImage
+            switch initialResult {
+            case .success(let img): baseImage = img
+            case .failure(let err):
+                replyWait(false, error: err.message)
+                return
+            }
+            let cropRect: CGRect?
+            if let region = request.region {
+                switch region.resolveNormalizedRect(videoWidth: baseImage.width, videoHeight: baseImage.height) {
+                case .success(let rect): cropRect = rect
+                case .failure(let err):
+                    replyWait(false, error: err.message)
+                    return
+                }
+            } else {
+                cropRect = nil
+            }
+            guard var referenceFP = ScreenTools.frameFingerprint(baseImage, normalizedCrop: cropRect) else {
+                replyWait(false, error: "无法计算画面采样指纹。")
+                return
+            }
+            var stableSinceNs = DispatchTime.now().uptimeNanoseconds
+            var lastScore: Double = 0
+
+            @MainActor func scheduleNextPoll() {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if self.exitPending || self.shuttingDown {
+                    replyWait(false, error: "NanoKVM 正在退出。")
+                    return
+                }
+                if now >= deadlineNs {
+                    let msg = modeStable ? "等待画面稳定超时（\(timeoutMs)ms）。" : "等待画面变化超时（\(timeoutMs)ms）。"
+                    replyWait(false, error: msg, changed: modeStable ? nil : false, stable: modeStable ? false : nil, diffScore: lastScore)
+                    return
+                }
+                let remainingMs = Int((deadlineNs - now) / 1_000_000)
+                let delayMs = min(pollMs, max(10, remainingMs))
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                        if self.exitPending || self.shuttingDown {
+                            replyWait(false, error: "NanoKVM 正在退出。")
+                            return
+                        }
+                        let captureTs = DispatchTime.now().uptimeNanoseconds
+                        self.captureFrameForAutomation(minTimestampNs: captureTs, maxCacheAgeMs: 0, timeoutSeconds: 1.0) { sampleResult in
+                            let checkNow = DispatchTime.now().uptimeNanoseconds
+                            guard case .success(let img) = sampleResult,
+                                  let fp = ScreenTools.frameFingerprint(img, normalizedCrop: cropRect) else {
+                                scheduleNextPoll()
+                                return
+                            }
+                            let cmp = ScreenTools.framesDiffer(referenceFP, fp, threshold: threshold)
+                            lastScore = cmp.diffScore
+                            if !modeStable {
+                                if cmp.differ {
+                                    replyWait(true, changed: true, diffScore: cmp.diffScore, finalImage: img)
+                                } else {
+                                    scheduleNextPoll()
+                                }
+                            } else {
+                                if cmp.differ {
+                                    referenceFP = fp
+                                    stableSinceNs = checkNow
+                                    scheduleNextPoll()
+                                } else if checkNow >= stableSinceNs && (checkNow - stableSinceNs) >= UInt64(stableMs) * 1_000_000 {
+                                    replyWait(true, stable: true, diffScore: cmp.diffScore, finalImage: img)
+                                } else {
+                                    scheduleNextPoll()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scheduleNextPoll()
+        }
+    }
+
+    private func handleBatchRequest(
+        request: AutomationRequest,
+        frontBefore: AutomationFrontmostApp,
+        startTime: UInt64,
+        reply: @escaping @Sendable (AutomationResponse) -> Void
+    ) {
+        guard let steps = request.batchSteps, !steps.isEmpty else {
+            reply(AutomationResponse(ok: false, error: "batch 缺少步骤列表。"))
+            return
+        }
+        guard steps.count <= AutomationProtocol.maxBatchSteps else {
+            reply(AutomationResponse(ok: false, error: "batch 步骤数不能超过 \(AutomationProtocol.maxBatchSteps)。"))
+            return
+        }
+        let stopOnError = request.stopOnError ?? true
+        let inheritedAllowLocked = request.allowWhenLocked == true
+        var results: [AutomationBatchStepResult] = []
+        var lastResponse: AutomationResponse?
+
+        @MainActor func finishBatch(allOK: Bool, error: String?) {
+            var res = self.buildStatusResponse(ok: allOK, error: error)
+            res.steps = results
+            if let last = lastResponse {
+                if let p = last.outputPath {
+                    res.outputPath = p
+                    res.outputWidth = last.outputWidth
+                    res.outputHeight = last.outputHeight
+                    res.outputFormat = last.outputFormat
+                }
+                if let t = last.text {
+                    res.text = t
+                    res.lines = last.lines
+                    res.items = last.items
+                    res.empty = last.empty
+                }
+                if let b = last.frameBlack { res.frameBlack = b }
+                if let c = last.changed { res.changed = c }
+                if let s = last.stable { res.stable = s }
+                if let d = last.diffScore { res.diffScore = d }
+                if let hx = last.hidX { res.hidX = hx; res.hidY = last.hidY }
+            }
+            res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+            res.frontmostAppBefore = frontBefore
+            res.frontmostAppAfter = self.currentFrontmostApp()
+            reply(res)
+        }
+
+        @MainActor func runNext(_ index: Int) {
+            if self.exitPending || self.shuttingDown {
+                finishBatch(allOK: false, error: "NanoKVM 正在退出。")
+                return
+            }
+            if index >= steps.count {
+                let failed = results.first { !$0.ok }
+                finishBatch(allOK: failed == nil, error: failed?.error)
+                return
+            }
+            let step = steps[index]
+            let stepStart = DispatchTime.now().uptimeNanoseconds
+            if step.command == "sleep" || step.command == "delay" {
+                let ms = max(0, min(AutomationProtocol.maxAfterDelayMs, step.ms ?? step.afterDelayMs ?? 150))
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) {
+                    MainActor.assumeIsolated {
+                        let elapsed = Int((DispatchTime.now().uptimeNanoseconds - stepStart) / 1_000_000)
+                        results.append(AutomationBatchStepResult(
+                            index: index, command: step.command, ok: true, error: nil, elapsedMs: elapsed
+                        ))
+                        runNext(index + 1)
+                    }
+                }
+                return
+            }
+            if step.command == "batch" || step.command == "run" {
+                let err = "batch 第 \(index + 1) 步禁止嵌套 batch/run。"
+                results.append(AutomationBatchStepResult(index: index, command: step.command, ok: false, error: err, elapsedMs: 0))
+                finishBatch(allOK: false, error: err)
+                return
+            }
+            let subReq = step.toAutomationRequest(inheritedAllowLocked: inheritedAllowLocked)
+            self.handleAutomationRequest(subReq) { stepRes in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        let elapsed = Int((DispatchTime.now().uptimeNanoseconds - stepStart) / 1_000_000)
+                        lastResponse = stepRes
+                        results.append(AutomationBatchStepResult(
+                            index: index,
+                            command: step.command,
+                            ok: stepRes.ok,
+                            error: stepRes.error,
+                            elapsedMs: elapsed,
+                            outputPath: stepRes.outputPath,
+                            text: stepRes.text,
+                            changed: stepRes.changed,
+                            stable: stepRes.stable
+                        ))
+                        if !stepRes.ok && stopOnError {
+                            finishBatch(allOK: false, error: "batch 第 \(index + 1) 步（\(step.command)）失败：\(stepRes.error ?? "未知错误")")
+                        } else {
+                            runNext(index + 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        runNext(0)
+    }
+
     /// Automation entry point for `nanokvm-ctl`. Never activates the app,
     /// never opens sheets/menus, and never touches the user's clipboard.
     func handleAutomationRequest(_ request: AutomationRequest, reply: @escaping @Sendable (AutomationResponse) -> Void) {
@@ -2200,6 +2558,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
         let frontBefore = currentFrontmostApp()
         let startTime = DispatchTime.now().uptimeNanoseconds
+        if AutomationProtocol.interactiveCommands.contains(request.command) || request.command == "type-secret" {
+            lastAutomationNs = startTime
+        }
 
         let observation: AutomationPostObservation
         switch AutomationProtocol.resolvePostObservation(for: request) {
@@ -2213,6 +2574,54 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         switch request.command {
         case "status":
             reply(buildStatusResponse())
+
+        case "wait-ready":
+            let timeoutMs = request.timeoutMs ?? AutomationProtocol.defaultWaitTimeoutMs
+            let allowLocked = request.allowWhenLocked == true
+            let deadlineNs = startTime + UInt64(timeoutMs) * 1_000_000
+            @MainActor func checkReady() {
+                if self.exitPending || self.shuttingDown {
+                    reply(AutomationResponse(ok: false, error: "NanoKVM 正在退出。"))
+                    return
+                }
+                self.refresh()
+                let lockedBlocked = !allowLocked && self.isMacScreenLocked()
+                if self.video.isLive && self.keyboard.ready && self.canvas?.routesInput == true && !lockedBlocked {
+                    var res = self.buildStatusResponse(ok: true)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadlineNs {
+                    let reason = lockedBlocked
+                        ? "等待就绪超时：本机 Mac 处于锁屏状态。"
+                        : "等待就绪超时（\(timeoutMs)ms）：当前状态为「\(self.buildStatusResponse().routingState ?? "未就绪")」。"
+                    var res = self.buildStatusResponse(ok: false, error: reason)
+                    res.elapsedMs = Int((now - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                    MainActor.assumeIsolated { checkReady() }
+                }
+            }
+            checkReady()
+
+        case "wait-change":
+            handleVisualWait(request: request, modeStable: false, observation: observation,
+                             frontBefore: frontBefore, startTime: startTime, reply: reply)
+
+        case "wait-stable":
+            handleVisualWait(request: request, modeStable: true, observation: observation,
+                             frontBefore: frontBefore, startTime: startTime, reply: reply)
+
+        case "batch", "run":
+            handleBatchRequest(request: request, frontBefore: frontBefore, startTime: startTime, reply: reply)
 
         case "cancel-typing":
             if typing == nil {
@@ -2229,6 +2638,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             reply(res)
 
         case "move":
+            if let lockErr = checkLockScreenGuard(for: request) {
+                reply(buildStatusResponse(ok: false, error: lockErr))
+                return
+            }
             guard let x = request.x, let y = request.y else {
                 reply(AutomationResponse(ok: false, error: "move 缺少 --x 或 --y 坐标。"))
                 return
@@ -2259,13 +2672,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     reply(res)
                     return
                 }
-                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                let doneNs = DispatchTime.now().uptimeNanoseconds
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime,
+                                               actionCompletedNs: doneNs, allowWhenLocked: request.allowWhenLocked == true,
+                                               configure: { res in
                     res.hidX = Int(point.hidX)
                     res.hidY = Int(point.hidY)
                 }, reply: reply)
             }
 
         case "click", "double-click", "right-click":
+            if let lockErr = checkLockScreenGuard(for: request) {
+                reply(buildStatusResponse(ok: false, error: lockErr))
+                return
+            }
             guard let x = request.x, let y = request.y else {
                 reply(AutomationResponse(ok: false, error: "\(request.command) 缺少 --x 或 --y 坐标。"))
                 return
@@ -2321,13 +2741,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     reply(res)
                     return
                 }
-                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                let doneNs = DispatchTime.now().uptimeNanoseconds
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime,
+                                               actionCompletedNs: doneNs, allowWhenLocked: request.allowWhenLocked == true,
+                                               configure: { res in
                     res.hidX = Int(point.hidX)
                     res.hidY = Int(point.hidY)
                 }, reply: reply)
             }
 
         case "drag":
+            if let lockErr = checkLockScreenGuard(for: request) {
+                reply(buildStatusResponse(ok: false, error: lockErr))
+                return
+            }
             guard let fromX = request.fromX, let fromY = request.fromY,
                   let toX = request.toX, let toY = request.toY else {
                 reply(AutomationResponse(ok: false, error: "drag 缺少起点或终点坐标。"))
@@ -2385,13 +2812,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     reply(res)
                     return
                 }
-                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                let doneNs = DispatchTime.now().uptimeNanoseconds
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime,
+                                               actionCompletedNs: doneNs, allowWhenLocked: request.allowWhenLocked == true,
+                                               configure: { res in
                     res.hidX = Int(toPoint.hidX)
                     res.hidY = Int(toPoint.hidY)
                 }, reply: reply)
             }
 
         case "scroll":
+            if let lockErr = checkLockScreenGuard(for: request) {
+                reply(buildStatusResponse(ok: false, error: lockErr))
+                return
+            }
             guard let delta = request.delta else {
                 reply(AutomationResponse(ok: false, error: "scroll 缺少 --delta 参数。"))
                 return
@@ -2448,14 +2882,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     reply(res)
                     return
                 }
-                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, configure: { res in
+                let doneNs = DispatchTime.now().uptimeNanoseconds
+                self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime,
+                                               actionCompletedNs: doneNs, allowWhenLocked: request.allowWhenLocked == true,
+                                               configure: { res in
                     res.hidX = Int(targetPoint.hidX)
                     res.hidY = Int(targetPoint.hidY)
                 }, reply: reply)
             }
 
-        case "type-text", "type-secret":
-            guard let text = request.text, !text.isEmpty else {
+        case "type-text", "type-secret", "type-pinyin":
+            if let lockErr = checkLockScreenGuard(for: request) {
+                reply(buildStatusResponse(ok: false, error: lockErr))
+                return
+            }
+            guard let rawText = request.text, !rawText.isEmpty else {
                 reply(AutomationResponse(ok: false, error: "文本不能为空。"))
                 return
             }
@@ -2469,8 +2910,51 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 return
             }
             let isSecret = request.command == "type-secret" || request.isSecret == true
-            let allowMultiline = isSecret ? false : (request.allowMultiline == true)
-            if let issue = TextTyper.validate(text, leds: keyboard.leds, allowMultiline: allowMultiline) {
+            let isPinyin = request.command == "type-pinyin"
+            var allowMultiline = isSecret ? false : (request.allowMultiline == true)
+            let typingMode: TextTypingMode
+            let text: String
+            var generatedPinyin: String?
+            if isPinyin {
+                let commitMode: PinyinCommitMode
+                if let rawCommit = request.pinyinCommit {
+                    guard let parsed = PinyinCommitMode.parse(rawCommit) else {
+                        reply(AutomationResponse(ok: false, error: "--commit 仅支持 space、enter 或 none。"))
+                        return
+                    }
+                    commitMode = parsed
+                } else {
+                    commitMode = .space
+                }
+                if commitMode == .enter { allowMultiline = true }
+                switch TextTyper.pinyinSequence(for: rawText, commit: commitMode, allowMultiline: allowMultiline) {
+                case .success(let converted):
+                    guard !converted.isEmpty else {
+                        reply(AutomationResponse(ok: false, error: "转换后的拼音序列为空。"))
+                        return
+                    }
+                    text = converted
+                    generatedPinyin = converted
+                    typingMode = .ascii
+                case .failure(let issue):
+                    reply(buildStatusResponse(ok: false, error: issue.localizedDescription))
+                    return
+                }
+            } else if isSecret {
+                text = rawText
+                typingMode = .ascii
+            } else if let rawMode = request.typingMode {
+                guard let parsed = TextTypingMode.parse(rawMode) else {
+                    reply(AutomationResponse(ok: false, error: "不支持的输入模式：\(rawMode)（仅支持 ascii 或 alt-gbk）。"))
+                    return
+                }
+                text = rawText
+                typingMode = parsed
+            } else {
+                text = rawText
+                typingMode = .ascii
+            }
+            if let issue = TextTyper.validate(text, leds: keyboard.leds, allowMultiline: allowMultiline, mode: typingMode) {
                 reply(buildStatusResponse(ok: false, error: issue.localizedDescription))
                 return
             }
@@ -2486,14 +2970,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     reply(AutomationResponse(ok: false, error: "应用已退出。"))
                     return
                 }
-                let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                let doneNs = DispatchTime.now().uptimeNanoseconds
+                let elapsed = Int((doneNs - startTime) / 1_000_000)
                 if let result {
                     switch result {
                     case .completed:
                         if observation.hasAny {
-                            self.finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, reply: reply)
+                            self.finishWithPostObservation(
+                                observation, frontBefore: frontBefore, startTime: startTime,
+                                actionCompletedNs: doneNs, allowWhenLocked: request.allowWhenLocked == true,
+                                configure: { res in res.pinyinText = generatedPinyin },
+                                reply: reply
+                            )
                         } else {
                             var res = self.buildStatusResponse(ok: true)
+                            res.pinyinText = generatedPinyin
                             res.elapsedMs = elapsed
                             res.frontmostAppBefore = frontBefore
                             res.frontmostAppAfter = self.currentFrontmostApp()
@@ -2501,12 +2992,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                         }
                     case .cancelled:
                         var res = self.buildStatusResponse(ok: false, error: "逐字键入已取消。")
+                        res.pinyinText = generatedPinyin
                         res.elapsedMs = elapsed
                         res.frontmostAppBefore = frontBefore
                         res.frontmostAppAfter = self.currentFrontmostApp()
                         reply(res)
                     case .failed(_, let reason):
                         var res = self.buildStatusResponse(ok: false, error: reason)
+                        res.pinyinText = generatedPinyin
                         res.elapsedMs = elapsed
                         res.frontmostAppBefore = frontBefore
                         res.frontmostAppAfter = self.currentFrontmostApp()
@@ -2514,13 +3007,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     }
                 } else {
                     var res = self.buildStatusResponse(ok: false, error: "等待键入超时，任务仍在后台运行（可查 status 或 cancel-typing）。")
+                    res.pinyinText = generatedPinyin
                     res.elapsedMs = elapsed
                     res.frontmostAppBefore = frontBefore
                     res.frontmostAppAfter = self.currentFrontmostApp()
                     reply(res)
                 }
             }
+            // Fast batched LED checks + consecutive Shift coalescing for CLI text typing.
+            let ledInterval = isSecret ? 4 : 16
             guard startTyping(text, allowMultiline: allowMultiline, isSecret: isSecret, silentCompletion: true,
+                              ledCheckInterval: ledInterval, coalesceShift: true, mode: typingMode,
                               onResult: wait ? { result in finishWait(result) } : nil) != nil else {
                 reply(buildStatusResponse(ok: false, error: "无法启动逐字键入。"))
                 return
@@ -2532,13 +3029,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 DispatchQueue.main.asyncAfter(deadline: .now() + sec, execute: work)
             } else {
                 var res = buildStatusResponse(ok: true)
+                res.pinyinText = generatedPinyin
                 res.frontmostAppBefore = frontBefore
                 res.frontmostAppAfter = currentFrontmostApp()
                 reply(res)
             }
 
         case "send-combo":
-            guard let name = request.combo, let combo = AutomationProtocol.specialCombo(named: name) else {
+            if let lockErr = checkLockScreenGuard(for: request) {
+                reply(buildStatusResponse(ok: false, error: lockErr))
+                return
+            }
+            guard let name = request.combo, let reports = AutomationProtocol.comboReports(named: name) else {
                 reply(AutomationResponse(ok: false, error: "不支持的组合键：\(request.combo ?? "")"))
                 return
             }
@@ -2547,13 +3049,26 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 reply(buildStatusResponse(ok: false, error: "当前不允许键鼠转发（\(buildStatusResponse().routingState ?? "未就绪")）。"))
                 return
             }
-            serial.sendSpecialCombo(combo)
-            finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, reply: reply)
+            serial.sendKeyReports(reports)
+            let doneNs = DispatchTime.now().uptimeNanoseconds
+            finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime,
+                                      actionCompletedNs: doneNs, allowWhenLocked: request.allowWhenLocked == true,
+                                      reply: reply)
 
         case "press-key":
-            guard let key = request.key,
-                  let reports = AutomationProtocol.buildKeyChordReports(key: key, modifiers: request.modifiers ?? []) else {
-                reply(AutomationResponse(ok: false, error: "无效的键名或修饰键：\(request.key ?? "")"))
+            if let lockErr = checkLockScreenGuard(for: request) {
+                reply(buildStatusResponse(ok: false, error: lockErr))
+                return
+            }
+            guard let key = request.key else {
+                reply(AutomationResponse(ok: false, error: "press-key 缺少键名。"))
+                return
+            }
+            let reports: [KeyboardReport]
+            switch AutomationProtocol.validateKeyChord(key: key, modifiers: request.modifiers ?? []) {
+            case .success(let built): reports = built
+            case .failure(let err):
+                reply(AutomationResponse(ok: false, error: err.message))
                 return
             }
             refresh()
@@ -2562,58 +3077,99 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 return
             }
             serial.sendKeyReports(reports)
-            finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime, reply: reply)
+            let doneNs = DispatchTime.now().uptimeNanoseconds
+            finishWithPostObservation(observation, frontBefore: frontBefore, startTime: startTime,
+                                      actionCompletedNs: doneNs, allowWhenLocked: request.allowWhenLocked == true,
+                                      reply: reply)
 
         case "ocr":
-            guard let source = currentSource else {
-                reply(buildStatusResponse(ok: false, error: "视频画面离线，无法执行 OCR。"))
+            let ocrLevel: OCRRecognitionLevel
+            switch AutomationProtocol.resolveOCRLevel(request.ocrLevel) {
+            case .success(let l): ocrLevel = l
+            case .failure(let err):
+                reply(AutomationResponse(ok: false, error: err.message))
                 return
             }
-            let cropRect: CGRect?
-            if let region = request.region {
-                guard let rect = region.cgRect else {
-                    reply(AutomationResponse(ok: false, error: "无效的归一化区域。"))
+            let includeBoxes = request.includeBoxes == true
+            let allowLocked = request.allowWhenLocked == true
+            captureFrameForAutomation(minTimestampNs: 0, maxCacheAgeMs: 120, timeoutSeconds: 1.8) { [weak self] frameResult in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                let image: CGImage
+                switch frameResult {
+                case .success(let img): image = img
+                case .failure(let err):
+                    var res = self.buildStatusResponse(ok: false, error: err.message)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
                     return
                 }
-                cropRect = rect
-            } else {
-                cropRect = nil
-            }
-            let includeBoxes = request.includeBoxes == true
-            let runOCR: (CGImage?) -> Void = { [weak self] image in
-                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
-                guard let image else { reply(self.buildStatusResponse(ok: false, error: "未能抓取当前视频帧。")); return }
-                ScreenTools.recognizeTextDetailed(in: image, normalizedCrop: cropRect) { [weak self] result in
+                let isBlack = ScreenTools.isBlackFrame(image)
+                if isBlack && self.isMacScreenLocked() && !allowLocked {
+                    var res = self.buildStatusResponse(ok: false, error: "本机 Mac 处于锁屏状态，采集画面为纯黑帧（解锁后重试，或显式传 --allow-locked）。")
+                    res.videoWidth = image.width
+                    res.videoHeight = image.height
+                    res.frameBlack = true
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                let cropRect: CGRect?
+                if let region = request.region {
+                    switch region.resolveNormalizedRect(videoWidth: image.width, videoHeight: image.height) {
+                    case .success(let rect): cropRect = rect
+                    case .failure(let err):
+                        reply(AutomationResponse(ok: false, error: err.message))
+                        return
+                    }
+                } else {
+                    cropRect = nil
+                }
+                ScreenTools.recognizeTextDetailed(in: image, normalizedCrop: cropRect, level: ocrLevel) { [weak self] result in
                     guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                    let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
                     switch result {
                     case .success(let detailed):
                         var res = self.buildStatusResponse(ok: true)
                         res.text = detailed.text
                         res.lines = detailed.lines
+                        res.empty = false
                         if includeBoxes { res.items = detailed.items }
                         res.videoWidth = image.width
                         res.videoHeight = image.height
+                        res.frameBlack = isBlack
+                        res.elapsedMs = elapsed
                         res.frontmostAppBefore = frontBefore
                         res.frontmostAppAfter = self.currentFrontmostApp()
                         reply(res)
                     case .failure(let error):
-                        var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
-                        res.frontmostAppBefore = frontBefore
-                        res.frontmostAppAfter = self.currentFrontmostApp()
-                        reply(res)
+                        if let toolErr = error as? ScreenToolsError, toolErr == .noTextFound {
+                            var res = self.buildStatusResponse(ok: true)
+                            res.text = ""
+                            res.lines = []
+                            res.empty = true
+                            if includeBoxes { res.items = [] }
+                            res.videoWidth = image.width
+                            res.videoHeight = image.height
+                            res.frameBlack = isBlack
+                            res.elapsedMs = elapsed
+                            res.frontmostAppBefore = frontBefore
+                            res.frontmostAppAfter = self.currentFrontmostApp()
+                            reply(res)
+                        } else {
+                            var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
+                            res.videoWidth = image.width
+                            res.videoHeight = image.height
+                            res.frameBlack = isBlack
+                            res.elapsedMs = elapsed
+                            res.frontmostAppBefore = frontBefore
+                            res.frontmostAppAfter = self.currentFrontmostApp()
+                            reply(res)
+                        }
                     }
-                }
-            }
-            if let image = screenSession.image {
-                runOCR(image)
-            } else {
-                capture.captureCurrentFrame { [weak self] image in
-                    guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
-                    guard self.currentSource == source else {
-                        reply(self.buildStatusResponse(ok: false, error: "视频设备已变更，已放弃旧帧。"))
-                        return
-                    }
-                    runOCR(image)
                 }
             }
 
@@ -2622,26 +3178,51 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 reply(AutomationResponse(ok: false, error: "缺少输出路径 --out。"))
                 return
             }
-            let cropRect: CGRect?
-            if let region = request.region {
-                guard let rect = region.cgRect else {
-                    reply(AutomationResponse(ok: false, error: "无效的归一化区域。"))
-                    return
-                }
-                cropRect = rect
-            } else {
-                cropRect = nil
-            }
-            guard let source = currentSource else {
-                reply(buildStatusResponse(ok: false, error: "视频画面离线，无法截图。"))
+            let imgOpts: (maxDim: Int?, format: ScreenshotFormat, quality: Double)
+            switch AutomationProtocol.resolveImageOptions(
+                maxDim: request.maxDim, formatRaw: request.imageFormat, quality: request.imageQuality
+            ) {
+            case .success(let v): imgOpts = v
+            case .failure(let err):
+                reply(AutomationResponse(ok: false, error: err.message))
                 return
             }
+            let allowLocked = request.allowWhenLocked == true
             let outURL = URL(fileURLWithPath: outPath)
-            let saveImage: (CGImage?) -> Void = { [weak self] image in
+            captureFrameForAutomation(minTimestampNs: 0, maxCacheAgeMs: 120, timeoutSeconds: 1.8) { [weak self] frameResult in
                 guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
-                guard let image else { reply(self.buildStatusResponse(ok: false, error: "未能抓取当前视频帧。")); return }
+                let image: CGImage
+                switch frameResult {
+                case .success(let img): image = img
+                case .failure(let err):
+                    var res = self.buildStatusResponse(ok: false, error: err.message)
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
+                let isBlack = ScreenTools.isBlackFrame(image)
+                if isBlack && self.isMacScreenLocked() && !allowLocked {
+                    var res = self.buildStatusResponse(ok: false, error: "本机 Mac 处于锁屏状态，采集画面为纯黑帧（解锁后重试，或显式传 --allow-locked）。")
+                    res.videoWidth = image.width
+                    res.videoHeight = image.height
+                    res.frameBlack = true
+                    res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                    return
+                }
                 let targetImage: CGImage
-                if let cropRect {
+                if let region = request.region {
+                    let cropRect: CGRect
+                    switch region.resolveNormalizedRect(videoWidth: image.width, videoHeight: image.height) {
+                    case .success(let rect): cropRect = rect
+                    case .failure(let err):
+                        reply(AutomationResponse(ok: false, error: err.message))
+                        return
+                    }
                     guard let cropped = ScreenTools.crop(image, normalizedRect: cropRect) else {
                         var res = self.buildStatusResponse(ok: false, error: ScreenToolsError.emptySelection.localizedDescription)
                         res.frontmostAppBefore = frontBefore
@@ -2653,37 +3234,141 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 } else {
                     targetImage = image
                 }
-                ScreenTools.savePNGAsync(targetImage, toExactURL: outURL) { [weak self] result in
+                ScreenTools.saveImageAsync(
+                    targetImage, toExactURL: outURL,
+                    format: imgOpts.format, quality: imgOpts.quality, maxDimension: imgOpts.maxDim
+                ) { [weak self] result in
                     guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                    let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
                     switch result {
-                    case .success(let saved):
+                    case .success(let info):
                         var res = self.buildStatusResponse(ok: true)
-                        res.outputPath = saved.path
+                        res.outputPath = info.url.path
                         res.videoWidth = image.width
                         res.videoHeight = image.height
-                        res.outputWidth = targetImage.width
-                        res.outputHeight = targetImage.height
+                        res.outputWidth = info.width
+                        res.outputHeight = info.height
+                        res.outputFormat = info.format.rawValue
+                        res.frameBlack = isBlack
+                        res.elapsedMs = elapsed
                         res.frontmostAppBefore = frontBefore
                         res.frontmostAppAfter = self.currentFrontmostApp()
                         reply(res)
                     case .failure(let error):
                         var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
+                        res.frameBlack = isBlack
+                        res.elapsedMs = elapsed
                         res.frontmostAppBefore = frontBefore
                         res.frontmostAppAfter = self.currentFrontmostApp()
                         reply(res)
                     }
                 }
             }
-            if let image = screenSession.image {
-                saveImage(image)
-            } else {
-                capture.captureCurrentFrame { [weak self] image in
-                    guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
-                    guard self.currentSource == source else {
-                        reply(self.buildStatusResponse(ok: false, error: "视频设备已变更，已放弃旧帧。"))
-                        return
-                    }
-                    saveImage(image)
+
+        case "usb-status":
+            guard let transfer else {
+                reply(buildStatusResponse(ok: false, error: "中转 U 盘模块尚未初始化。"))
+                return
+            }
+            transfer.automationStatus { [weak self] status in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                var res = self.buildStatusResponse(ok: true)
+                res.usb = status
+                res.elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                res.frontmostAppBefore = frontBefore
+                res.frontmostAppAfter = self.currentFrontmostApp()
+                reply(res)
+            }
+
+        case "usb-send-text":
+            guard let transfer else {
+                reply(buildStatusResponse(ok: false, error: "中转 U 盘模块尚未初始化。"))
+                return
+            }
+            guard let text = request.text, !text.isEmpty else {
+                reply(AutomationResponse(ok: false, error: "usb-send-text 文本不能为空。"))
+                return
+            }
+            let filename = request.usbFilename ?? "剪贴板.txt"
+            let legacyCRLF = request.usbLegacyCRLF == true
+            let eject = request.usbEject ?? true
+            transfer.automationSendText(text, filename: filename, legacyCRLF: legacyCRLF, eject: eject, volumeFilter: request.usbVolume) { [weak self] result in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                switch result {
+                case .success(let info):
+                    var res = self.buildStatusResponse(ok: true)
+                    res.usbBatch = info.batchName
+                    res.usbVolume = info.volumeName
+                    res.usbEjected = info.ejected
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                case .failure(let error):
+                    var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                }
+            }
+
+        case "usb-send-files":
+            guard let transfer else {
+                reply(buildStatusResponse(ok: false, error: "中转 U 盘模块尚未初始化。"))
+                return
+            }
+            guard let files = request.usbFiles, !files.isEmpty else {
+                reply(AutomationResponse(ok: false, error: "usb-send-files 缺少文件或文件夹路径。"))
+                return
+            }
+            let eject = request.usbEject ?? true
+            transfer.automationSendFiles(files, eject: eject, volumeFilter: request.usbVolume) { [weak self] result in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                switch result {
+                case .success(let info):
+                    var res = self.buildStatusResponse(ok: true)
+                    res.usbBatch = info.batchName
+                    res.usbVolume = info.volumeName
+                    res.usbEjected = info.ejected
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                case .failure(let error):
+                    var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                }
+            }
+
+        case "usb-eject":
+            guard let transfer else {
+                reply(buildStatusResponse(ok: false, error: "中转 U 盘模块尚未初始化。"))
+                return
+            }
+            transfer.automationEject(volumeFilter: request.usbVolume) { [weak self] result in
+                guard let self else { reply(AutomationResponse(ok: false, error: "应用已退出。")); return }
+                let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+                switch result {
+                case .success(let volName):
+                    var res = self.buildStatusResponse(ok: true)
+                    res.usbVolume = volName
+                    res.usbEjected = true
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
+                case .failure(let error):
+                    var res = self.buildStatusResponse(ok: false, error: error.localizedDescription)
+                    res.elapsedMs = elapsed
+                    res.frontmostAppBefore = frontBefore
+                    res.frontmostAppAfter = self.currentFrontmostApp()
+                    reply(res)
                 }
             }
 
@@ -2830,6 +3515,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private func shutdown(_ attempt: TerminationAttempt) {
         guard !shuttingDown else { return }
         shuttingDown = true
+        if let activity = appNapActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            appNapActivity = nil
+        }
         activeMouseCancel?()
         automationServer?.stop()
         automationServer = nil

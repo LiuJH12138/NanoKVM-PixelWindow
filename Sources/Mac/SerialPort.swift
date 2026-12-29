@@ -172,10 +172,14 @@ final class KVMSerial {
     }
 
     func startTypingASCII(_ text: String, allowMultiline: Bool = false,
+                          ledCheckInterval: Int = 1, coalesceShift: Bool = false,
+                          mode: TextTypingMode = .ascii,
                           onProgress: @escaping (TextTypingProgress) -> Void,
                           onComplete: @escaping (TextTypingResult) -> Void) {
         driver.queue.async { [driver] in
-            driver.startTyping(text, allowMultiline: allowMultiline, onProgress: onProgress, onComplete: onComplete)
+            driver.startTyping(text, allowMultiline: allowMultiline,
+                               ledCheckInterval: ledCheckInterval, coalesceShift: coalesceShift,
+                               mode: mode, onProgress: onProgress, onComplete: onComplete)
         }
     }
 
@@ -246,10 +250,19 @@ private final class SerialDriver {
     private enum OpenRequest { case selected, direct(String) }
     private var pendingOpen: OpenRequest?
 
-    private enum TypingStage { case release, requestLEDs, interCharLEDs, checkingLEDs, typing, finishing }
+    private enum TypingStage {
+        case release, requestLEDs, interCharLEDs, checkingLEDs
+        case enableNumLockDown, enableNumLockUp, verifyNumLock
+        case typing
+        case restoreNumLockDown, restoreNumLockUp, finishing
+    }
     private var typer: TextTyper?
     private var typingStage = TypingStage.release
     private var typingLEDs: TypingLEDPolicy?
+    private var typingLEDCheckInterval = 1
+    private var typingCharsSinceLEDCheck = 0
+    private var typingRestoringNumLock = false
+    private var typingNumLockSequence: UInt64?
     private var progressHandler: ((TextTypingProgress) -> Void)?
     private var completionHandler: ((TextTypingResult) -> Void)?
     var isTyping: Bool { typer != nil }
@@ -508,13 +521,38 @@ private final class SerialDriver {
                 // Client completions wait for descriptor cancellation as well.
                 break
             case .didAcknowledgeKeyboard(let sequence):
+                if typingNumLockSequence == sequence {
+                    typingNumLockSequence = nil
+                    switch typingStage {
+                    case .enableNumLockDown: typingStage = .enableNumLockUp
+                    case .enableNumLockUp: typingStage = .verifyNumLock
+                    case .restoreNumLockDown: typingStage = .restoreNumLockUp
+                    case .restoreNumLockUp: typingStage = .typing
+                    default: break
+                    }
+                    break
+                }
                 let before = typer?.progress.confirmedCount ?? 0
                 if typer?.acknowledge(sequence: sequence) == true, let typer {
                     report(typer.progress)
                     if typer.progress.confirmedCount > before, !typer.isFinished,
                        typingLEDs?.blocked(by: KeyboardLEDs(raw: 2), progress: typer.progress) == true {
-                        // Reuse an in-flight periodic probe or request a fresh one before the next letter.
-                        typingStage = machine.snapshot.queuedFrames > 0 ? .checkingLEDs : .interCharLEDs
+                        typingCharsSinceLEDCheck += 1
+                        let shouldProbe: Bool
+                        if typingLEDCheckInterval <= 1 {
+                            shouldProbe = true
+                        } else {
+                            // Batch LED probes in fast typing mode and skip probes when the next char is not a letter
+                            // or while Shift is coalesced across consecutive shifted characters (probes require neutral keyboard).
+                            shouldProbe = !typer.holdingShift &&
+                                typingCharsSinceLEDCheck >= typingLEDCheckInterval &&
+                                typer.nextCharacterIsLetter
+                        }
+                        if shouldProbe {
+                            typingCharsSinceLEDCheck = 0
+                            // Reuse an in-flight periodic probe or request a fresh one before the next letter.
+                            typingStage = machine.snapshot.queuedFrames > 0 ? .checkingLEDs : .interCharLEDs
+                        }
                     }
                 }
             }
@@ -588,6 +626,8 @@ private final class SerialDriver {
     }
 
     func startTyping(_ text: String, allowMultiline: Bool = false,
+                     ledCheckInterval: Int = 1, coalesceShift: Bool = false,
+                     mode: TextTypingMode = .ascii,
                      onProgress: @escaping (TextTypingProgress) -> Void,
                      onComplete: @escaping (TextTypingResult) -> Void) {
         let fallbackProgress = TextTypingProgress(confirmedCount: 0, totalCount: text.count, uncertainInFlight: false)
@@ -598,7 +638,7 @@ private final class SerialDriver {
         }
         let created: TextTyper
         do {
-            created = try TextTyper(text, allowMultiline: allowMultiline)
+            created = try TextTyper(text, allowMultiline: allowMultiline, coalesceShift: coalesceShift, mode: mode)
         } catch {
             let message = error.localizedDescription
             DispatchQueue.main.async { onComplete(.failed(fallbackProgress, message)) }
@@ -607,6 +647,10 @@ private final class SerialDriver {
         typer = created
         progressHandler = onProgress
         completionHandler = onComplete
+        typingLEDCheckInterval = max(1, ledCheckInterval)
+        typingCharsSinceLEDCheck = 0
+        typingRestoringNumLock = false
+        typingNumLockSequence = nil
         let progress = created.progress
         report(progress)
         if progress.totalCount == 0 {
@@ -636,17 +680,45 @@ private final class SerialDriver {
             // Cached LEDs can predate the confirmation sheet or a local Caps Lock key.
             typingStage = .checkingLEDs
             apply(machine.enqueue(.probe, now: now))
-        case .checkingLEDs, .typing:
+        case .checkingLEDs:
+            guard !stopForCapsLock() else { return }
+            if typer?.containsAltGBK == true, machine.leds?.numLock == false, !typingRestoringNumLock {
+                typingRestoringNumLock = true
+                typingStage = .enableNumLockDown
+                typingNumLockSequence = machine.nextKeyboardSequence
+                apply(machine.enqueue(.keyboard(KeyboardReport(keys: [TextTyper.numLockUsage])), now: now))
+                return
+            }
             typingStage = .typing
+            pullText()
+        case .enableNumLockDown, .restoreNumLockDown:
+            break
+        case .enableNumLockUp:
+            typingNumLockSequence = machine.nextKeyboardSequence
+            apply(machine.enqueue(.keyboard(KeyboardReport()), now: now))
+        case .verifyNumLock:
+            typingStage = .typing
+            apply(machine.enqueue(.probe, now: now))
+        case .typing:
             guard !stopForCapsLock() else { return }
             if typer?.isFinished == true {
-                // An ACK has no sequence number. Check a different command before
-                // declaring success so a duplicate cannot mask a late C2.
-                typingStage = .finishing
-                apply(machine.enqueue(.probe, now: now))
+                if typingRestoringNumLock {
+                    typingRestoringNumLock = false
+                    typingStage = .restoreNumLockDown
+                    typingNumLockSequence = machine.nextKeyboardSequence
+                    apply(machine.enqueue(.keyboard(KeyboardReport(keys: [TextTyper.numLockUsage])), now: now))
+                } else {
+                    // An ACK has no sequence number. Check a different command before
+                    // declaring success so a duplicate cannot mask a late C2.
+                    typingStage = .finishing
+                    apply(machine.enqueue(.probe, now: now))
+                }
             } else if let report = typer?.nextReport(sequence: machine.nextKeyboardSequence) {
                 apply(machine.enqueue(.keyboard(report), now: now))
             }
+        case .restoreNumLockUp:
+            typingNumLockSequence = machine.nextKeyboardSequence
+            apply(machine.enqueue(.keyboard(KeyboardReport()), now: now))
         case .finishing:
             if let progress = typer?.progress { completeText(.completed(progress)) }
         }
@@ -666,6 +738,10 @@ private final class SerialDriver {
         progressHandler = nil
         completionHandler = nil
         typingLEDs = nil
+        typingLEDCheckInterval = 1
+        typingCharsSinceLEDCheck = 0
+        typingRestoringNumLock = false
+        typingNumLockSequence = nil
         typingStage = .release
     }
 }

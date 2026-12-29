@@ -183,37 +183,50 @@ Written in pure **Swift** using native Apple frameworks (`AppKit`, `AVFoundation
 <details>
 <summary><strong>Zero-Interrupt Local Automation CLI (<code>nanokvm-ctl</code>)</strong></summary>
 
-Bundled inside `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`, talking over a strictly owner-only (`0700` dir, `0600` socket, `getpeereid` UID check) local Unix domain socket — giving scripts and AI agents a complete keyboard + mouse + vision closed loop with zero foreground focus steal, zero modal alerts, and zero clipboard mutation:
+Bundled inside `NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl`, talking over a strictly owner-only (`0700` dir, `0600` socket, `getpeereid` UID check) local Unix domain socket — giving scripts and AI agents a complete keyboard + mouse + vision + USB transfer closed loop with zero foreground focus steal, zero modal alerts, and zero clipboard mutation:
 
 ```sh
 CTL="/Applications/NanoKVM 原生窗口.app/Contents/MacOS/nanokvm-ctl"
 
-# Telemetry & offline vision
-"$CTL" status                                                   # Live JSON telemetry, resolution & frontmost app
-"$CTL" ocr --region 0.0,0.05,0.6,0.4 --boxes                    # Offline Vision OCR (--boxes adds full-frame norm/pixel rects & centers cx,cy)
-"$CTL" screenshot --out /tmp/kvm.png --region 0.1,0.1,0.5,0.5   # 1:1 lossless raw frame PNG (optional normalized --region crop)
+# One-click PATH symlink install (defaults to ~/.local/bin/nanokvm-ctl)
+"$CTL" install-cli
+
+# Telemetry, visual waits & offline vision
+"$CTL" status                                                   # Live JSON telemetry (macScreenLocked/measuredFPS/lastFrameAgeMs/human-agent/USB)
+"$CTL" wait-ready --timeout-ms 5000                             # Wait until video & serial are ready
+"$CTL" wait-change --region-px 0,0,960,540 --timeout-ms 5000 --after-screenshot /tmp/changed.jpg --max-dim 960 --format jpeg
+"$CTL" wait-stable --stable-ms 450 --after-ocr --level fast --boxes
+"$CTL" ocr --region 100,100,800,400 --boxes --level fast        # Accepts 0..1 normalized or >1 pixel regions, --level fast|accurate
+"$CTL" screenshot -o /tmp/kvm.jpg --region-px 0,0,960,540 --max-dim 960 --format jpeg --quality 0.8
 
 # Direct CH9329 HID mouse control (raw frame pixels 0..<W, 0..<H by default; --norm for 0..1 top-left)
-"$CTL" move --x 960 --y 540                                     # Move pointer (optional --norm)
+"$CTL" move --x 960 --y 540 --quiet                             # --quiet/--compact prints minimal JSON on success
 "$CTL" click --x 576 --y 567 --button left --count 1            # Left/right/middle click (--count 1|2|3; --modifiers allows ctrl,shift,alt only)
 "$CTL" double-click --x 576 --y 567                             # Alias for click --count 2
 "$CTL" right-click --x 576 --y 567                              # Alias for click --button right
 "$CTL" drag --from-x 200 --from-y 300 --to-x 600 --to-y 300 --steps 12 --duration-ms 200
 "$CTL" scroll --delta -3 --repeat 2                             # Positive=up, negative=down (omitting --x/--y scrolls at current pointer / center)
 
-# Keyboard input & chords
-printf '%s' 'C:\Temp\a=1+2' | "$CTL" type-text --wait --stdin   # Single/multiline ASCII typing (--multiline)
+# Keyboard input, solo modifiers, hardware Alt+GBK Chinese typing & batching
+printf '%s' 'C:\Temp\a=1+2' | "$CTL" type-text --wait --stdin   # Fast ASCII typing (supports --multiline)
+printf '%s' '中文测试，Hello 123！' | "$CTL" type-text --unicode --wait --stdin  # Pure HID Alt+Numpad GBK/CP936 typing (zh-CN CP936 Windows locale; auto-toggles & restores NumLock)
+printf '%s' '你好，世界！' | "$CTL" type-pinyin --wait --stdin   # Native macOS CFStringTransform Pinyin typing (works on en-US Windows with Microsoft Pinyin IME)
+"$CTL" press-key shift                                          # Solo safe modifier taps (shift/lshift/rshift/ctrl/alt, e.g. Windows IME toggle)
 "$CTL" press-key a --modifiers ctrl                             # Direct USB HID key chord (including equal)
-"$CTL" send-combo win-d                                         # All 12 built-in special key combos
+"$CTL" send-combo win-space                                     # 12 built-in combos + win-space / ctrl-space / alt-shift / win-r
+"$CTL" batch --json '[{"command":"click","x":500,"y":300},{"command":"wait-stable","stableMs":400},{"command":"screenshot","outputPath":"/tmp/res.jpg","maxDim":960,"imageFormat":"jpeg"}]'
 
-# Single-call action + delay + observation loop (all keyboard/mouse commands; default 150ms delay, max 10000ms)
-"$CTL" click --x 576 --y 567 --after-delay-ms 200 --after-screenshot /tmp/after.png --after-ocr --boxes --after-region 0.1,0.1,0.8,0.8
+# Transfer USB Drive CLI (lossless UTF-8 text & files without clipboard)
+"$CTL" usb-status
+printf '%s' 'Long Unicode text' | "$CTL" usb-send-text --stdin --filename note.txt
+"$CTL" usb-send-files /path/to/file1 /path/to/folder
+"$CTL" usb-eject
 
 # Silent state & view toggles
 "$CTL" set --freeze on --view-only off --zoom 1.0
 ```
 
-> Mouse commands strictly honor `viewOnly`, `frozen`, and serial pairing, forbid `Win`/`Command` click modifiers, and always release buttons and modifiers on completion or interruption.
+> Safety & compatibility: Mouse commands strictly honor `viewOnly`, `frozen`, and serial pairing and forbid `Win`/`Command` click modifiers; blind HID actions are blocked by default when the host Mac screen is locked (`macScreenLocked: true`, override with `--allow-locked`); `type-text --unicode` (`--mode alt-gbk`) targets Simplified Chinese Windows CP936 standard inputs (non-GBK emoji are rejected; for non-CP936 environments or custom web inputs prefer `usb-send-text`).
 
 </details>
 

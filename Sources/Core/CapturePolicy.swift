@@ -200,24 +200,31 @@ struct CaptureHealthMachine {
     private(set) var generation: UInt64 = 0
     private(set) var state: CaptureState = .stopped
     private(set) var retryAt: UInt64?
-    private(set) var stallTimeoutNs: UInt64 = 2_000_000_000
+    let defaultStallTimeoutNs: UInt64
+    private(set) var stallTimeoutNs: UInt64
     private var frameTime: UInt64 = 0
     private static let initialDelay: UInt64 = 500_000_000
     private var delay = initialDelay
+
+    init(defaultStallTimeoutNs: UInt64 = 2_000_000_000) {
+        let clamped = max(2_000_000_000, defaultStallTimeoutNs)
+        self.defaultStallTimeoutNs = clamped
+        self.stallTimeoutNs = clamped
+    }
 
     @discardableResult
     mutating func beginAttempt() -> UInt64 {
         generation += 1
         state = .waitingForPermission
         retryAt = nil
-        stallTimeoutNs = 2_000_000_000
+        stallTimeoutNs = defaultStallTimeoutNs
         return generation
     }
 
     mutating func setExpectedFrameDuration(seconds: Double) {
         guard seconds.isFinite, seconds > 0,
               let duration = UInt64(exactly: (seconds * 1_000_000_000).rounded(.up)) else { return }
-        stallTimeoutNs = max(2_000_000_000, min(duration, UInt64.max / 5) * 5)
+        stallTimeoutNs = max(defaultStallTimeoutNs, min(duration, UInt64.max / 5) * 5)
     }
 
     mutating func stop() {

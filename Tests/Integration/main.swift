@@ -207,6 +207,7 @@ enum IntegrationChecks {
         try transfers()
         try MainActor.assumeIsolated { try canvasInput() }
         try automationMouseWireFrames()
+        try typingAltGBKAndFastBatchedLEDs()
         try MainActor.assumeIsolated { try AudioLifecycleChecks.runAll() }
         print(String(format: "Integration checks passed in %.3f s", uptime - start))
     }
@@ -413,6 +414,72 @@ enum IntegrationChecks {
         try peer.send(mouseACK)
         try wait("scroll wire drain") { serial.snapshot.queuedFrames == 0 }
         print("PASS automation Ctrl+click & coordinate-less scroll CH9329 wire sequence")
+    }
+
+    private static func typingAltGBKAndFastBatchedLEDs() throws {
+        let serial = KVMSerial(discovery: VirtualPorts().discovery)
+        let peer = try Peer(serial)
+        defer { peer.unplug() }
+        // Start with NumLock OFF (leds == 0) to verify auto-enable + restore around Alt+GBK.
+        try peer.handshake(serial, leds: 0)
+
+        var result: TextTypingResult?
+        serial.startTypingASCII("中", allowMultiline: false, ledCheckInterval: 16, coalesceShift: true, mode: .altGBK,
+                                onProgress: { _ in }, onComplete: { result = $0 })
+        try peer.typingPreflight(leds: 0)
+        // Auto-toggle NumLock ON before Alt+Keypad sequence.
+        try peer.expect(keyboard(0, 83))
+        try peer.send(keyACK)
+        try peer.expect(keyboard(0, 0))
+        try peer.send(keyACK)
+        try peer.expect(frame(1, []))
+        try peer.replyInfo(attached: true, leds: 1) // NumLock now ON
+
+        // Alt+Keypad 54992 -> usages [93, 92, 97, 97, 90].
+        let alt: UInt8 = HIDModifiers.leftOption.rawValue
+        try peer.expect(keyboard(alt, 0))
+        try peer.send(keyACK)
+        for usage: UInt8 in [93, 92, 97, 97, 90] {
+            try peer.expect(keyboard(alt, usage))
+            try peer.send(keyACK)
+            try peer.expect(keyboard(alt, 0))
+            try peer.send(keyACK)
+        }
+        try peer.expect(keyboard(0, 0))
+        try peer.send(keyACK)
+
+        // Auto-restore NumLock OFF after completion, then final probe.
+        try peer.expect(keyboard(0, 83))
+        try peer.send(keyACK)
+        try peer.expect(keyboard(0, 0))
+        try peer.send(keyACK)
+        try peer.expect(frame(1, []))
+        try peer.replyInfo(attached: true, leds: 0)
+        try wait("alt-gbk completed") { result != nil }
+        try check(result == .completed(TextTypingProgress(confirmedCount: 1, totalCount: 1, uncertainInFlight: false)),
+                  "alt-gbk result wrong: \(String(describing: result))")
+
+        // Verify batched LED check + consecutive Shift coalescing on "ABC" (no per-char GET_INFO probes!).
+        result = nil
+        serial.startTypingASCII("ABC", allowMultiline: false, ledCheckInterval: 16, coalesceShift: true, mode: .ascii,
+                                onProgress: { _ in }, onComplete: { result = $0 })
+        try peer.typingPreflight(leds: 0)
+        let s: UInt8 = HIDModifiers.leftShift.rawValue
+        for packet in [
+            keyboard(s, 0),
+            keyboard(s, 4), keyboard(s, 0),
+            keyboard(s, 5), keyboard(s, 0),
+            keyboard(s, 6), keyboard(0, 0)
+        ] {
+            try peer.expect(packet)
+            try peer.send(keyACK)
+        }
+        try peer.expect(frame(1, []))
+        try peer.replyInfo(attached: true, leds: 0)
+        try wait("fast coalesced typing completed") { result != nil }
+        try check(result == .completed(TextTypingProgress(confirmedCount: 3, totalCount: 3, uncertainInFlight: false)),
+                  "fast coalesced typing failed: \(String(describing: result))")
+        print("PASS Alt+GBK auto-NumLock toggle/restore and fast batched-LED coalesced-Shift typing")
     }
 
     private static func pairedHotplug() throws {

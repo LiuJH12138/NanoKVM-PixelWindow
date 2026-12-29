@@ -13,7 +13,7 @@ enum ScreenToolsError: LocalizedError {
         switch self {
         case .noFrame: return "未能获取当前视频帧，请确认画面在线后重试。"
         case .emptySelection: return "所选区域过小，未能裁剪画面。"
-        case .encodeFailed: return "无法编码 PNG 截图。"
+        case .encodeFailed: return "无法编码截图图像。"
         case .noTextFound: return "所选画面中未识别到文字。"
         }
     }
@@ -23,6 +23,13 @@ struct ScreenOCRResult: Equatable {
     let text: String
     let lines: [String]
     let items: [AutomationOCRItem]
+}
+
+struct SavedImageInfo: Equatable {
+    let url: URL
+    let width: Int
+    let height: Int
+    let format: ScreenshotFormat
 }
 
 enum ScreenTools {
@@ -59,10 +66,110 @@ enum ScreenTools {
         return image.cropping(to: rect)
     }
 
+    /// Proportionally downscale an image so its longest side does not exceed `maxDimension`.
+    static func resized(_ image: CGImage, maxDimension: Int) -> CGImage {
+        let longSide = max(image.width, image.height)
+        guard maxDimension > 0, longSide > maxDimension else { return image }
+        let scale = Double(maxDimension) / Double(longSide)
+        let w = max(1, Int((Double(image.width) * scale).rounded()))
+        let h = max(1, Int((Double(image.height) * scale).rounded()))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? image
+    }
+
+    /// Pure RGBA8 pixel buffer black-frame check (every RGB sample <= 8).
+    static func isBlackSample(_ rgba: [UInt8], threshold: UInt8 = 8) -> Bool {
+        guard rgba.count >= 4, rgba.count.isMultiple(of: 4) else { return false }
+        var i = 0
+        while i < rgba.count {
+            if rgba[i] > threshold || rgba[i + 1] > threshold || rgba[i + 2] > threshold {
+                return false
+            }
+            i += 4
+        }
+        return true
+    }
+
+    /// Fast (<0.1 ms) black-frame detector via 32x18 downsampled RGBA8 thumbnail.
+    static func isBlackFrame(_ image: CGImage) -> Bool {
+        let w = 32, h = 18
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = pixels.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? isBlackSample(pixels) : false
+    }
+
+    /// Low-overhead 64x36 grayscale visual fingerprint for `wait-change` / `wait-stable`.
+    static func frameFingerprint(_ image: CGImage, normalizedCrop: CGRect? = nil) -> [UInt8]? {
+        let target: CGImage
+        if let normalizedCrop {
+            guard let cropped = crop(image, normalizedRect: normalizedCrop) else { return nil }
+            target = cropped
+        } else {
+            target = image
+        }
+        let w = 64, h = 36
+        var gray = [UInt8](repeating: 0, count: w * h)
+        let ok = gray.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                      space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(target, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? gray : nil
+    }
+
+    /// Compare two equal-sized grayscale fingerprints. Returns `(differ, diffScore)` where
+    /// `diffScore` is the fraction of cells whose luma changed by at least `pixelDelta`.
+    static func framesDiffer(_ a: [UInt8], _ b: [UInt8],
+                             threshold: Double = AutomationProtocol.defaultDiffThreshold,
+                             pixelDelta: Int = 10) -> (differ: Bool, diffScore: Double) {
+        guard !a.isEmpty, a.count == b.count else { return (false, 0) }
+        var changed = 0
+        for i in 0..<a.count {
+            if abs(Int(a[i]) - Int(b[i])) >= pixelDelta {
+                changed += 1
+            }
+        }
+        let score = (Double(changed) / Double(a.count) * 10000.0).rounded() / 10000.0
+        return (score >= threshold, score)
+    }
+
     private static func encodeImageRepresentations(_ image: CGImage) -> (png: Data, tiff: Data?)? {
         let rep = NSBitmapImageRep(cgImage: image)
         guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
         return (png, rep.tiffRepresentation)
+    }
+
+    static func encodeImage(_ image: CGImage, format: ScreenshotFormat, quality: Double = 0.85) -> Data? {
+        let rep = NSBitmapImageRep(cgImage: image)
+        switch format {
+        case .png:
+            return rep.representation(using: .png, properties: [:])
+        case .jpeg:
+            let q = min(1.0, max(0.1, quality))
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: NSNumber(value: q)])
+        }
     }
 
     @MainActor
@@ -123,8 +230,7 @@ enum ScreenTools {
             url = targetDir.appendingPathComponent("\(stem)-\(suffix).png")
             suffix += 1
         }
-        let rep = NSBitmapImageRep(cgImage: image)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
+        guard let png = encodeImage(image, format: .png) else {
             throw ScreenToolsError.encodeFailed
         }
         try png.write(to: url, options: .atomic)
@@ -133,16 +239,26 @@ enum ScreenTools {
 
     static func savePNGAsync(_ image: CGImage, toExactURL url: URL,
                              completion: @escaping @MainActor (Result<URL, Error>) -> Void) {
+        saveImageAsync(image, toExactURL: url, format: .png) { result in
+            completion(result.map(\.url))
+        }
+    }
+
+    static func saveImageAsync(_ image: CGImage, toExactURL url: URL,
+                               format: ScreenshotFormat = .png,
+                               quality: Double = AutomationProtocol.defaultJPEGQuality,
+                               maxDimension: Int? = nil,
+                               completion: @escaping @MainActor (Result<SavedImageInfo, Error>) -> Void) {
         ioQueue.async {
-            let result = Result<URL, Error> {
+            let result = Result<SavedImageInfo, Error> {
+                let outputImage = maxDimension.map { resized(image, maxDimension: $0) } ?? image
                 let parent = url.deletingLastPathComponent()
                 try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                let rep = NSBitmapImageRep(cgImage: image)
-                guard let png = rep.representation(using: .png, properties: [:]) else {
+                guard let encoded = encodeImage(outputImage, format: format, quality: quality) else {
                     throw ScreenToolsError.encodeFailed
                 }
-                try png.write(to: url, options: .atomic)
-                return url
+                try encoded.write(to: url, options: .atomic)
+                return SavedImageInfo(url: url, width: outputImage.width, height: outputImage.height, format: format)
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -224,14 +340,95 @@ enum ScreenTools {
         return ctx.makeImage() ?? image
     }
 
+    private static func sampleCornerColor(_ image: CGImage) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        var pixel = [UInt8](repeating: 255, count: 4)
+        let ok = pixel.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(data: base, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                return false
+            }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard ok else { return (1, 1, 1) }
+        return (CGFloat(pixel[0]) / 255.0, CGFloat(pixel[1]) / 255.0, CGFloat(pixel[2]) / 255.0)
+    }
+
+    /// Upscale small crops AND add a uniform margin border around the image so glyphs flush
+    /// against the left/top/right/bottom crop edge are not clipped by Apple Vision.
+    static func preparedForOCRWithPadding(_ image: CGImage, padding: Int = 16) -> (image: CGImage, contentRectNormalized: CGRect) {
+        let upscaled = preparedForOCR(image)
+        let minSide = min(image.width, image.height)
+        guard minSide < 600, padding > 0 else {
+            return (upscaled, CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        let pad = padding
+        let totalW = upscaled.width + pad * 2
+        let totalH = upscaled.height + pad * 2
+        guard let ctx = CGContext(data: nil, width: totalW, height: totalH, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return (upscaled, CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        let bg = sampleCornerColor(upscaled)
+        ctx.setFillColor(red: bg.r, green: bg.g, blue: bg.b, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+        ctx.interpolationQuality = .high
+        ctx.draw(upscaled, in: CGRect(x: pad, y: pad, width: upscaled.width, height: upscaled.height))
+        guard let padded = ctx.makeImage() else {
+            return (upscaled, CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        let rect = CGRect(
+            x: CGFloat(pad) / CGFloat(totalW),
+            y: CGFloat(pad) / CGFloat(totalH),
+            width: CGFloat(upscaled.width) / CGFloat(totalW),
+            height: CGFloat(upscaled.height) / CGFloat(totalH)
+        )
+        return (padded, rect)
+    }
+
+    /// Map a Vision normalized bottom-left bounding box from padded canvas space back to
+    /// the original unpadded crop normalized space `[0, 1] x [0, 1]`.
+    static func unmapPaddedVisionBox(_ box: CGRect, contentRectNormalized content: CGRect) -> CGRect {
+        guard content.width > 0, content.height > 0 else { return box }
+        let x0 = min(max(0.0, (box.minX - content.minX) / content.width), 1.0)
+        let y0 = min(max(0.0, (box.minY - content.minY) / content.height), 1.0)
+        let x1 = min(max(x0, (box.maxX - content.minX) / content.width), 1.0)
+        let y1 = min(max(y0, (box.maxY - content.minY) / content.height), 1.0)
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+    }
+
+    /// Pre-load Vision OCR CoreML models on a low-priority background thread after launch
+    /// to eliminate 30s+ cold-start latency on the first CLI OCR call.
+    static func warmUpOCR() {
+        DispatchQueue.global(qos: .utility).async {
+            ocrQueue.async {
+                guard let ctx = CGContext(data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                      let dummy = ctx.makeImage() else { return }
+                let handler = VNImageRequestHandler(cgImage: dummy, options: [:])
+                for level: VNRequestTextRecognitionLevel in [.fast, .accurate] {
+                    let req = VNRecognizeTextRequest()
+                    req.recognitionLevel = level
+                    req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+                    try? handler.perform([req])
+                }
+            }
+        }
+    }
+
     static func recognizeText(in image: CGImage, normalizedCrop: CGRect? = nil,
                               completion: @escaping @MainActor (Result<String, Error>) -> Void) {
-        recognizeTextDetailed(in: image, normalizedCrop: normalizedCrop) { result in
+        recognizeTextDetailed(in: image, normalizedCrop: normalizedCrop, level: .accurate) { result in
             completion(result.map(\.text))
         }
     }
 
     static func recognizeTextDetailed(in image: CGImage, normalizedCrop: CGRect? = nil,
+                                      level: OCRRecognitionLevel = .accurate,
                                       completion: @escaping @MainActor (Result<ScreenOCRResult, Error>) -> Void) {
         let fullWidth = image.width
         let fullHeight = image.height
@@ -251,10 +448,10 @@ enum ScreenTools {
             appliedCropRect = nil
         }
         ocrQueue.async {
-            let prepared = preparedForOCR(target)
+            let (prepared, contentRect) = preparedForOCRWithPadding(target)
             let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
+            request.recognitionLevel = (level == .fast) ? .fast : .accurate
+            request.usesLanguageCorrection = (level == .accurate)
             request.automaticallyDetectsLanguage = true
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
             request.minimumTextHeight = 0.0
@@ -264,7 +461,8 @@ enum ScreenTools {
                 let observations = request.results ?? []
                 let rawItems: [(String, CGRect)] = observations.compactMap { obs in
                     guard let candidate = obs.topCandidates(1).first else { return nil }
-                    return (candidate.string, obs.boundingBox)
+                    let box = unmapPaddedVisionBox(obs.boundingBox, contentRectNormalized: contentRect)
+                    return (candidate.string, box)
                 }
                 let assembled = assembleOCRResult(rawItems, imageWidth: fullWidth, imageHeight: fullHeight,
                                                   cropPixelRect: appliedCropRect)

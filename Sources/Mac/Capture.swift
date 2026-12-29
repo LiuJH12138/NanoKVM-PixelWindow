@@ -34,6 +34,11 @@ final class CaptureLiveSignal {
     }
 }
 
+struct CaptureLiveTelemetry: Equatable {
+    let measuredFPS: Double
+    let lastFrameAgeMs: Int?
+}
+
 /// A stable preview session with replaceable inputs, outputs and observers.
 /// Install callbacks before start. Only onLiveChanged runs on captureQueue.
 final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -51,12 +56,25 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     // All lifecycle and health state belongs to captureQueue.
     private let captureQueue = DispatchQueue(label: "local.nanokvm.capture")
-    private var health = CaptureHealthMachine()
+    // Allow 4s of transient UVC/GPU jitter before declaring a stall and tearing down
+    // the stream + CH340 serial link.
+    private var health = CaptureHealthMachine(defaultStallTimeoutNs: 4_000_000_000)
     private var activeDeviceUniqueID: String?
     private var sleeping = false
     private var watchdog: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
     private var pendingLive: DispatchWorkItem?
+
+    // Lightweight live telemetry readable from any thread (e.g. automation `status`).
+    private let telemetryLock = NSLock()
+    private var telemetryLastSampleNs: UInt64 = 0
+    private var telemetryMeasuredFPS: Double = 0
+
+    private struct PendingFrameRequest {
+        let minTimestampNs: UInt64
+        let allowCacheFallback: Bool
+        let handler: (CGImage?) -> Void
+    }
 
     // Access these fields only on sampleQueue. Never synchronously call back
     // into captureQueue from the delegate: teardown waits for sampleQueue to drain.
@@ -68,8 +86,11 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var negotiatedFPS: Double = 0
     private var lastMetricsPublish: UInt64 = 0
     private var lastHeartbeatDispatch: UInt64 = 0
+    private var lastDecodedImage: CGImage?
+    private var lastDecodedTimestampNs: UInt64 = 0
+    private var lastDecodedGeneration: UInt64 = 0
     private var nextFrameRequestID: UInt64 = 1
-    private var pendingFrameRequests: [UInt64: (CGImage?) -> Void] = [:]
+    private var pendingFrameRequests: [UInt64: PendingFrameRequest] = [:]
 
     override init() {
         super.init()
@@ -109,19 +130,60 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    /// Capture the next native full-resolution frame without retaining AVFoundation pixel buffers.
-    func captureCurrentFrame(timeoutSeconds: TimeInterval = 0.6, completion: @escaping (CGImage?) -> Void) {
+    func telemetry() -> CaptureLiveTelemetry {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let (lastSample, fps) = telemetryLock.withLock { (telemetryLastSampleNs, telemetryMeasuredFPS) }
+        guard lastSample > 0, now >= lastSample else {
+            return CaptureLiveTelemetry(measuredFPS: 0, lastFrameAgeMs: nil)
+        }
+        let ageMs = Int((now - lastSample) / 1_000_000)
+        // If no frame arrived for >1.5s, report 0 fps immediately instead of stale 60 fps.
+        let effectiveFPS = ageMs > 1500 ? 0.0 : ((fps * 10.0).rounded() / 10.0)
+        return CaptureLiveTelemetry(measuredFPS: effectiveFPS, lastFrameAgeMs: ageMs)
+    }
+
+    /// Capture a native full-resolution frame without retaining AVFoundation pixel buffers.
+    /// - `minTimestampNs`: require a live frame captured at or after this monotonic uptime timestamp.
+    /// - `maxCacheAgeMs`: if > 0 and `minTimestampNs == 0`, return a recently decoded frame immediately when fresh.
+    /// - `allowCacheFallback`: on timeout (when `minTimestampNs == 0`), fall back to a recent (<2s) decoded frame.
+    func captureCurrentFrame(timeoutSeconds: TimeInterval = 1.6,
+                             minTimestampNs: UInt64 = 0,
+                             maxCacheAgeMs: Int = 0,
+                             allowCacheFallback: Bool = true,
+                             completion: @escaping (CGImage?) -> Void) {
         sampleQueue.async {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if minTimestampNs == 0, maxCacheAgeMs > 0,
+               let cached = self.lastDecodedImage,
+               self.lastDecodedGeneration == self.sampleGeneration,
+               now >= self.lastDecodedTimestampNs,
+               (now - self.lastDecodedTimestampNs) <= UInt64(maxCacheAgeMs) * 1_000_000 {
+                DispatchQueue.main.async { completion(cached) }
+                return
+            }
             guard self.sampleOutput != nil else {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
             let id = self.nextFrameRequestID
             self.nextFrameRequestID &+= 1
-            self.pendingFrameRequests[id] = completion
-            self.sampleQueue.asyncAfter(deadline: .now() + max(0.1, timeoutSeconds)) { [weak self] in
-                guard let self, let handler = self.pendingFrameRequests.removeValue(forKey: id) else { return }
-                DispatchQueue.main.async { handler(nil) }
+            self.pendingFrameRequests[id] = PendingFrameRequest(
+                minTimestampNs: minTimestampNs,
+                allowCacheFallback: allowCacheFallback && minTimestampNs == 0,
+                handler: completion
+            )
+            self.sampleQueue.asyncAfter(deadline: .now() + max(0.15, timeoutSeconds)) { [weak self] in
+                guard let self, let req = self.pendingFrameRequests.removeValue(forKey: id) else { return }
+                let fallbackNow = DispatchTime.now().uptimeNanoseconds
+                if req.allowCacheFallback,
+                   let cached = self.lastDecodedImage,
+                   self.lastDecodedGeneration == self.sampleGeneration,
+                   fallbackNow >= self.lastDecodedTimestampNs,
+                   (fallbackNow - self.lastDecodedTimestampNs) <= 2_000_000_000 {
+                    DispatchQueue.main.async { req.handler(cached) }
+                } else {
+                    DispatchQueue.main.async { req.handler(nil) }
+                }
             }
         }
     }
@@ -313,11 +375,18 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             negotiatedFPS = 0
             lastMetricsPublish = 0
             lastHeartbeatDispatch = 0
+            lastDecodedImage = nil
+            lastDecodedTimestampNs = 0
+            lastDecodedGeneration = 0
             let pending = Array(pendingFrameRequests.values)
             pendingFrameRequests.removeAll()
-            for handler in pending {
-                DispatchQueue.main.async { handler(nil) }
+            for req in pending {
+                DispatchQueue.main.async { req.handler(nil) }
             }
+        }
+        telemetryLock.withLock {
+            telemetryLastSampleNs = 0
+            telemetryMeasuredFPS = 0
         }
         DispatchQueue.main.async { [weak self] in self?.onMetrics?(nil) }
     }
@@ -355,14 +424,30 @@ final class Capture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let size = CMVideoFormatDescriptionGetPresentationDimensions(desc, usePixelAspectRatio: true, useCleanAperture: true)
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
         if !pendingFrameRequests.isEmpty {
-            let handlers = Array(pendingFrameRequests.values)
-            pendingFrameRequests.removeAll()
-            let image = Self.decodeFrame(sample, context: ciContext)
-            for handler in handlers {
-                DispatchQueue.main.async { handler(image) }
+            let readyIDs = pendingFrameRequests.compactMap { id, req in
+                now >= req.minTimestampNs ? id : nil
+            }
+            if !readyIDs.isEmpty, let image = Self.decodeFrame(sample, context: ciContext) {
+                lastDecodedImage = image
+                lastDecodedTimestampNs = now
+                lastDecodedGeneration = sampleGeneration
+                var handlers: [(CGImage?) -> Void] = []
+                handlers.reserveCapacity(readyIDs.count)
+                for id in readyIDs {
+                    if let req = pendingFrameRequests.removeValue(forKey: id) {
+                        handlers.append(req.handler)
+                    }
+                }
+                for handler in handlers {
+                    DispatchQueue.main.async { handler(image) }
+                }
             }
         }
         let fps = frameRate.record(at: now)
+        telemetryLock.withLock {
+            telemetryLastSampleNs = now
+            telemetryMeasuredFPS = fps
+        }
         if lastMetricsPublish == 0 || (now > lastMetricsPublish && now - lastMetricsPublish >= 1_000_000_000) {
             lastMetricsPublish = now
             let code = CMFormatDescriptionGetMediaSubType(desc)

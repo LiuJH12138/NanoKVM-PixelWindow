@@ -709,7 +709,11 @@ final class USBTransfer {
     private let closeRequests = TransferCloseRequests()
     private var closeWhenFinished = false
     private var unmountObserver: NSObjectProtocol?
+    private var mountObserver: NSObjectProtocol?
     private let notifications = NSWorkspace.shared.notificationCenter
+    private(set) var cachedAutomationStatus = AutomationUSBStatus(
+        mounted: false, busy: false, savedUUID: nil, selectedVolume: nil, volumes: []
+    )
     var canStartTransfer: () -> Bool = { true }
     var busy: Bool { cancellation != nil || !closeRequests.isEmpty }
     var canDrop: Bool { !busy && window.attachedSheet == nil && canStartTransfer() }
@@ -720,6 +724,10 @@ final class USBTransfer {
         selection = VolumeSelection(savedUUID: UserDefaults.standard.string(forKey: diskKey)) { uuid in
             if let uuid { UserDefaults.standard.set(uuid, forKey: diskKey) }
             else { UserDefaults.standard.removeObject(forKey: diskKey) }
+        }
+        mountObserver = notifications.addObserver(forName: NSWorkspace.didMountNotification,
+                                                  object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshCachedAutomationStatus() }
         }
         unmountObserver = notifications.addObserver(forName: NSWorkspace.didUnmountNotification,
                                                     object: nil, queue: .main) { [weak self] event in
@@ -736,11 +744,14 @@ final class USBTransfer {
                 if let target = self.target, url == nil || target.root.path == url?.path {
                     self.cancellation?.markUnmounted()
                 }
+                self.refreshCachedAutomationStatus()
             }
         }
+        refreshCachedAutomationStatus()
     }
 
     deinit {
+        if let mountObserver { notifications.removeObserver(mountObserver) }
         if let unmountObserver { notifications.removeObserver(unmountObserver) }
     }
 
@@ -1011,5 +1022,245 @@ final class USBTransfer {
         panel.informativeText = detail
         panel.addButton(withTitle: "好")
         panel.beginSheetModal(for: window) { _ in completion() }
+    }
+
+    // MARK: - Headless Local Automation (Zero-Modal, Zero-Focus)
+
+    private func buildAutomationStatus(from disks: [USBVolume]) -> AutomationUSBStatus {
+        let descriptors = disks.map(\.descriptor)
+        selection.observe(descriptors)
+        let decision = VolumeSelection.selectVolume(from: descriptors,
+                                                    currentSelection: selectedMount?.descriptor,
+                                                    savedUUID: selection.savedUUID)
+        let activeDesc: VolumeDescriptor?
+        switch decision {
+        case .selected(let desc): activeDesc = desc
+        case .choose(let list) where list.count == 1: activeDesc = list[0]
+        default: activeDesc = nil
+        }
+        let volumes = disks.map { disk in
+            AutomationUSBVolume(
+                name: disk.name,
+                mountPath: disk.root.path,
+                uuid: disk.uuid,
+                availableBytes: disk.availableBytes,
+                totalBytes: disk.totalBytes,
+                isFAT32: disk.isFAT32,
+                selected: activeDesc.map { disk.descriptor.isSameMount(as: $0) } ?? false
+            )
+        }
+        let status = AutomationUSBStatus(
+            mounted: !volumes.isEmpty,
+            busy: busy,
+            savedUUID: selection.savedUUID,
+            selectedVolume: activeDesc?.name,
+            volumes: volumes
+        )
+        cachedAutomationStatus = status
+        return status
+    }
+
+    func refreshCachedAutomationStatus() {
+        worker.async {
+            let disks = USBVolume.mounted()
+            DispatchQueue.main.async { [weak self] in
+                _ = self?.buildAutomationStatus(from: disks)
+            }
+        }
+    }
+
+    func automationStatus(completion: @escaping @MainActor (AutomationUSBStatus) -> Void) {
+        worker.async {
+            let disks = USBVolume.mounted()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    completion(AutomationUSBStatus(mounted: false, busy: false, savedUUID: nil, selectedVolume: nil, volumes: []))
+                    return
+                }
+                completion(self.buildAutomationStatus(from: disks))
+            }
+        }
+    }
+
+    private func resolveAutomationVolume(from disks: [USBVolume], filter: String?) -> Result<USBVolume, TransferProblem> {
+        let descriptors = disks.map(\.descriptor)
+        selection.observe(descriptors)
+        if let filter, !filter.isEmpty {
+            let matches = disks.filter {
+                $0.root.path == filter ||
+                $0.name.caseInsensitiveCompare(filter) == .orderedSame ||
+                ($0.uuid?.caseInsensitiveCompare(filter) == .orderedSame)
+            }
+            guard !matches.isEmpty else {
+                let available = disks.map { "\($0.name) (\($0.root.path))" }.joined(separator: "、")
+                let hint = available.isEmpty ? "当前未检测到可写 USB 存储盘。" : "当前可用盘：\(available)。"
+                return .failure(TransferProblem("未找到指定中转 U 盘「\(filter)」。\(hint)"))
+            }
+            guard matches.count == 1 else {
+                return .failure(TransferProblem("匹配到多个名为「\(filter)」的 U 盘，请改用完整挂载路径 --volume /Volumes/... 指定。"))
+            }
+            return .success(matches[0])
+        }
+        let decision = VolumeSelection.selectVolume(from: descriptors,
+                                                    currentSelection: selectedMount?.descriptor,
+                                                    savedUUID: selection.savedUUID)
+        switch decision {
+        case .selected(let desc):
+            guard let vol = disks.first(where: { $0.descriptor.isSameMount(as: desc) }) else {
+                return .failure(.disconnected)
+            }
+            return .success(vol)
+        case .choose(let list) where list.count == 1:
+            guard let vol = disks.first(where: { $0.descriptor.isSameMount(as: list[0]) }) else {
+                return .failure(.disconnected)
+            }
+            return .success(vol)
+        case .choose(let list):
+            let names = list.map { "\($0.name) (\($0.mountPath))" }.joined(separator: "、")
+            return .failure(TransferProblem("检测到多个可写 USB 存储盘（\(names)），请通过 --volume 指定目标盘。"))
+        case .ambiguous(let list):
+            let names = list.map { "\($0.name) (\($0.mountPath))" }.joined(separator: "、")
+            return .failure(TransferProblem("检测到重复 UUID 的多个 U 盘（\(names)），请通过 --volume 挂载路径指定。"))
+        case .savedNotFound:
+            return .failure(TransferProblem("找不到已绑定的中转 U 盘，请确认拨键已切至 H 并等待 macOS 挂载，或使用 --volume 指定。"))
+        case .noVolumes:
+            return .failure(TransferProblem("当前未检测到可写 USB 存储盘，请将中转 U 盘拨至 H 后重试。"))
+        }
+    }
+
+    func automationSendText(_ text: String, filename: String = "剪贴板.txt",
+                            legacyCRLF: Bool = false, eject: Bool = true, volumeFilter: String? = nil,
+                            completion: @escaping @MainActor (Result<(batchName: String, volumeName: String, ejected: Bool), Error>) -> Void) {
+        let mode: ClipboardLineEndingMode = legacyCRLF ? .legacyWindowsCRLFWithBOM : .exactUTF8
+        let payload = ClipboardPayload.encode(text, mode: mode)
+        automationTransfer(sources: [.clipboard(filename: filename, data: payload)],
+                           eject: eject, volumeFilter: volumeFilter, completion: completion)
+    }
+
+    func automationSendFiles(_ paths: [String], eject: Bool = true, volumeFilter: String? = nil,
+                             completion: @escaping @MainActor (Result<(batchName: String, volumeName: String, ejected: Bool), Error>) -> Void) {
+        let urls = paths.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        automationTransfer(sources: urls.map(BatchSource.file),
+                           eject: eject, volumeFilter: volumeFilter, completion: completion)
+    }
+
+    private func automationTransfer(
+        sources: [BatchSource], eject: Bool, volumeFilter: String?,
+        completion: @escaping @MainActor (Result<(batchName: String, volumeName: String, ejected: Bool), Error>) -> Void
+    ) {
+        guard !busy && canStartTransfer() else {
+            completion(.failure(TransferProblem("当前已有中转 U 盘传输任务正在运行，请稍后重试。")))
+            return
+        }
+        let token = TransferCancellation()
+        cancellation = token
+        worker.async {
+            let disks = USBVolume.mounted()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    completion(.failure(TransferProblem("应用已退出。")))
+                    return
+                }
+                guard self.cancellation === token else {
+                    completion(.failure(TransferProblem.cancelled))
+                    return
+                }
+                _ = self.buildAutomationStatus(from: disks)
+                let volume: USBVolume
+                switch self.resolveAutomationVolume(from: disks, filter: volumeFilter) {
+                case .success(let v): volume = v
+                case .failure(let err):
+                    self.cancellation = nil
+                    completion(.failure(err))
+                    return
+                }
+                guard volume.hasMediaIdentity else {
+                    self.cancellation = nil
+                    completion(.failure(TransferProblem("无法验证 U 盘介质身份，已中止写入。")))
+                    return
+                }
+                self.target = volume
+                self.worker.async {
+                    let result = Result<(batchName: String, volumeName: String, ejected: Bool), Error> {
+                        if eject {
+                            let batch = try USBBatch.transfer(
+                                sources, to: volume, validate: token.checkMount,
+                                eject: { try NSWorkspace.shared.unmountAndEjectDevice(at: $0) },
+                                cancellation: token
+                            )
+                            return (batch, volume.name, true)
+                        } else {
+                            let url = try USBBatch.copy(
+                                sources, to: volume.root, device: volume.device,
+                                validate: token.checkMount, cancellation: token
+                            )
+                            return (url.lastPathComponent, volume.name, false)
+                        }
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else {
+                            completion(result)
+                            return
+                        }
+                        self.cancellation = nil
+                        self.target = nil
+                        if case .success(let info) = result {
+                            self.selectedMount = info.ejected ? nil : volume
+                            self.selection.remember(volume.descriptor)
+                        }
+                        self.refreshCachedAutomationStatus()
+                        completion(result)
+                    }
+                }
+            }
+        }
+    }
+
+    func automationEject(volumeFilter: String? = nil,
+                         completion: @escaping @MainActor (Result<String, Error>) -> Void) {
+        guard !busy && canStartTransfer() else {
+            completion(.failure(TransferProblem("当前已有中转 U 盘传输任务正在运行，暂无法推出。")))
+            return
+        }
+        let token = TransferCancellation()
+        cancellation = token
+        worker.async {
+            let disks = USBVolume.mounted()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    completion(.failure(TransferProblem("应用已退出。")))
+                    return
+                }
+                guard self.cancellation === token else {
+                    completion(.failure(TransferProblem.cancelled))
+                    return
+                }
+                let volume: USBVolume
+                switch self.resolveAutomationVolume(from: disks, filter: volumeFilter) {
+                case .success(let v): volume = v
+                case .failure(let err):
+                    self.cancellation = nil
+                    completion(.failure(err))
+                    return
+                }
+                self.worker.async {
+                    let result = Result<String, Error> {
+                        try volume.validateMedia()
+                        try NSWorkspace.shared.unmountAndEjectDevice(at: volume.root)
+                        return volume.name
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else {
+                            completion(result)
+                            return
+                        }
+                        self.cancellation = nil
+                        if case .success = result { self.selectedMount = nil }
+                        self.refreshCachedAutomationStatus()
+                        completion(result)
+                    }
+                }
+            }
+        }
     }
 }

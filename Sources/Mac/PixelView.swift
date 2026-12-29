@@ -189,6 +189,7 @@ final class PixelView: NSView {
     var onRegionSelected: ((RegionSelectionResult) -> Void)?
     var onRegionCancelled: (() -> Void)?
     var onOverlayLayout: (() -> Void)?
+    var onManualInput: (() -> Void)?
 
     var aspect: CGFloat = 16.0 / 9.0
     var sourcePixels: CGSize = CGSize(width: 1920, height: 1080)
@@ -661,6 +662,7 @@ final class PixelView: NSView {
               let position = videoPosition(point, in: preview.frame, aspect: aspect, clampToBounds: false),
               input.beginMouseGesture(button: button, windowActive: true) else { return }
         send(input.synchronizeMouseModifiers(mouseModifiers(for: event)))
+        onManualInput?()
         serial.mouse(position, buttons: input.buttons)
     }
 
@@ -810,6 +812,7 @@ final class PixelView: NSView {
                                       isMomentum: !event.momentumPhase.isEmpty, isGestureEnded: ended)
         guard !steps.isEmpty else { return }
         send(input.synchronizeMouseModifiers(mouseModifiers(for: event), wheel: true))
+        onManualInput?()
         for step in steps { serial.mouse(position, buttons: input.buttons, wheel: Int(step)) }
         send(input.finishMouseModifiers())
     }
@@ -834,6 +837,7 @@ final class PixelView: NSView {
     }
 
     private func send(_ reports: [KeyboardReport]) {
+        if !reports.isEmpty { onManualInput?() }
         for report in reports { serial.keyboard(report.modifiers, report.keys) }
     }
 
